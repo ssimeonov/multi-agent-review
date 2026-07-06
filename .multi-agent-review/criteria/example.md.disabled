@@ -1,0 +1,20 @@
+---
+# This example applies only to the 'security' lens and the 'review.default'
+# template. Delete this frontmatter block to make the chunk apply to every
+# review lane, or edit the lists to scope it differently.
+lenses:
+  - security
+templates:
+  - review.default
+---
+
+## Repo-specific review guidance (example)
+
+Rename this file to a plain `.md` name (e.g. `criteria/security.md`) to
+activate it. Files ending in `.md.disabled` are ignored by discovery, so this
+example never injects content until you opt in.
+
+- The `legacy/` directory is intentionally untyped; do not flag missing type
+  hints there.
+- Treat raw SQL string interpolation in `scripts/analytics/` as a
+  high-severity finding: those queries run against production.

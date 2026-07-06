@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multi-Agent Review -- User Guide</title>
+<style>
+:root { color-scheme: light dark; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
+    Arial, sans-serif;
+  line-height: 1.6;
+  max-width: 46rem;
+  margin: 2rem auto;
+  padding: 0 1rem;
+  color: #1b1f23;
+  background: #ffffff;
+}
+h1, h2, h3, h4 { line-height: 1.25; margin-top: 1.6em; }
+h1 { border-bottom: 1px solid #d0d7de; padding-bottom: .3em; }
+h2 { border-bottom: 1px solid #d0d7de; padding-bottom: .2em; }
+a { color: #0969da; }
+code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  background: rgba(175, 184, 193, 0.2);
+  padding: .15em .35em;
+  border-radius: 4px;
+  font-size: 90%;
+}
+pre {
+  background: #f6f8fa;
+  padding: 1rem;
+  overflow: auto;
+  border-radius: 6px;
+}
+pre code { background: none; padding: 0; }
+pre.mermaid { background: none; text-align: center; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #d0d7de; padding: .4em .8em; }
+blockquote {
+  margin: 0;
+  padding: 0 1em;
+  color: #57606a;
+  border-left: .25em solid #d0d7de;
+}
+@media (prefers-color-scheme: dark) {
+  body { color: #c9d1d9; background: #0d1117; }
+  h1, h2 { border-bottom-color: #30363d; }
+  a { color: #58a6ff; }
+  code { background: rgba(110, 118, 129, 0.4); }
+  pre { background: #161b22; }
+  th, td { border-color: #30363d; }
+  blockquote { color: #8b949e; border-left-color: #30363d; }
+}
+</style>
+</head>
+<body>
+<h1 id="multi-agent-review-user-guide">Multi-Agent Review -- User Guide</h1>
+<p>This is the single-source-of-truth guide for the multi-agent code review tool:
+what a review does, the words it uses, and how to wire a repository to it. It
+lives inside the plugin so <code>/multi-review help</code> can point you here at any time.</p>
+<p>A generated HTML rendering (<code>USER-GUIDE.html</code>) sits beside this file for
+comfortable reading and is where the diagrams render best. The Markdown you are
+reading is the only edited source; the HTML is regenerated from it by
+<code>scripts/build-user-guide.sh</code>.</p>
+<p>Contents:</p>
+<ul>
+<li><a href="#why-another-code-review-plugin">Why another code review plugin?</a></li>
+<li><a href="#using-a-review">Using a review</a></li>
+<li><a href="#terminology">Terminology</a></li>
+<li><a href="#what-a-review-does">What a review does</a></li>
+<li><a href="#consumption-modes">Consumption modes</a></li>
+<li><a href="#customization">Customization</a></li>
+<li><a href="#lenses">Lenses</a></li>
+<li><a href="#backlog-kinds">Backlog kinds</a></li>
+<li><a href="#criteria-chunks">Criteria chunks</a></li>
+<li><a href="#prompt-template-overlay">Prompt-template overlay</a></li>
+<li><a href="#lifecycle-commands-init-and-doctor">Lifecycle commands: init and doctor</a></li>
+<li><a href="#template-resolution">Template resolution</a></li>
+<li><a href="#where-to-go-next">Where to go next</a></li>
+</ul>
+<h2 id="why-another-code-review-plugin">Why another code review plugin?</h2>
+<ul>
+<li>
+<p>In-session code review subagents are lazy: they succumb to early exit pressure. 
+  This plugin supports executing reviews in independent sessions.</p>
+</li>
+<li>
+<p>Built-in code review agents lack customization. This plugin supports executing a 
+  review across multiple customizable lenses: general correctness, security, and 
+  even custom lenses you define, e.g., implementation consistency with code in 
+  different repositories.</p>
+</li>
+<li>
+<p>Code review quality drops sharply as the change scope increases. This plugin
+  automatically partitions large change scopes into independent reviews and
+  integrates the findings.</p>
+</li>
+<li>
+<p>Different agents, e.g., Claude &amp; Codex, find different issues. This plugin 
+  automatically launches reviews across both Claude and Codex, with the models your
+  claude and codex CLIs are configured to use, and integrates their findings.</p>
+</li>
+<li>
+<p>Code reviews tend to report the same issues over and over again. This plugin can 
+  access a durable issue backlog, which you can customize to tie into your 
+  projects' issue tracking system, so that you are not distracted by known issues.</p>
+</li>
+<li>
+<p>Fixes can introduce issues. This plugin optionally manages fixes on a separate
+  branch, one commit per fix, and then automatically reviews the updated codebase.
+  The cycle can repeat automatically until no high-priority in-scope issues remain
+  (bounded by a three-wave hard cap, since review effectiveness decays).</p>
+</li>
+</ul>
+<h2 id="using-a-review">Using a review</h2>
+<p>Ask for a review; get back one severity-ranked findings document -- and, when
+you ask for it, applied fixes on a branch.</p>
+<p>From a Claude Code session with the plugin installed:</p>
+<pre><code>/multi-review staged                              # review staged changes
+/multi-review                                     # onboarding help in an unconfigured repo
+&quot;review my last 3 commits&quot;
+&quot;review these files: src/a.py src/b.py&quot;
+&quot;review and fix&quot;                                  # also apply the findings in an isolated worktree
+</code></pre>
+<p>What you get back:</p>
+<ul>
+<li><strong>A canonical findings document</strong> -- deduplicated findings ranked P0-P3, each
+  classified as in-scope, pre-existing (out of scope), or already tracked in
+  your backlog, plus a recommended fix order and residual-risk notes.</li>
+<li><strong>A backlog that stays current</strong> -- newly discovered out-of-scope issues are
+  appended to your durable backlog automatically when one is wired (see
+  <a href="#backlog-kinds">Backlog kinds</a>).</li>
+<li><strong>Fixes, when requested</strong> -- fixer agents apply findings on an isolated
+  branch, one commit per fix, re-validating each finding first, and report what
+  was fixed, what was not, and why.</li>
+</ul>
+<p>Independent reviewer agents cover the same change and their reports are merged,
+so you read one document, not N. The rest of this guide defines the words that
+document uses and explains how the pipeline behind it works.</p>
+<h2 id="terminology">Terminology</h2>
+<p>These are the words the reports, prompts, and help output use. They are precise
+and not interchangeable. The order below follows how a review naturally
+unfolds, so the glossary reads as a story.</p>
+<ul>
+<li><strong>Lens</strong> -- a named review discipline: what reviewers should attend to,
+  rendered as a review template plus optional rubric references. Given a set of
+  changes, a review examines them through one or more lenses: general
+  correctness (the default), security, data-engineering pattern conformance,
+  and so on. You can create new lenses that fit your repository needs.</li>
+<li><strong>Partition</strong> -- one unit of the scope split when a change is too large to
+  review well in one pass: the scope is broken into separate, independent
+  reviews, split by logical cohesion rather than directory layout. Partitions
+  run in parallel and do not feed each other; each gets its own scope prefix.</li>
+<li><strong>Seam</strong> -- the cross-partition dependency edges a partitioning cut creates:
+  caller/callee pairs, shared data structures, schemas, contracts, and imports
+  that span two partitions. Partition boundaries are exactly where integration
+  issues hide, so a dedicated seam review covers these edges (a built-in lens
+  applied to a computed scope). The seam manifest records every edge; an empty
+  manifest is meaningful evidence that the partitions are independent.</li>
+<li><strong>Lane</strong> -- one agent's path within a single review execution. Different
+  agents find different issues, so the same (partition x lens) scope can be
+  covered redundantly by provider-backed lanes -- a Claude lane and a Codex
+  lane today -- plus a merge lane that reconciles their reports.</li>
+<li><strong>Template</strong> -- the concrete prompt text that drives a lane, selected by name
+  (for example <code>review.security</code>, <code>merge.default</code>, <code>merge.global</code>). Lenses
+  point at templates; you rarely name a template directly.</li>
+<li><strong>Profile</strong> -- a named bundle of template defaults. Only the <code>default</code>
+  profile ships today; it applies to every review.</li>
+<li><strong>Global merge</strong> -- for readability, the separate review outputs converge:
+  each cell's lanes merge into one integrated report (the lane merge), and when
+  a review spans more than one cell (lens x partition x lane), the global merge
+  consolidates every integrated report -- partitions x lenses, plus the seam 
+  review -- into one canonical findings document.</li>
+<li><strong>Backlog</strong> -- findings are classified relative to the change under
+  review (in scope versus pre-existing/out of scope) and matched against the
+  repo's durable record of known, deliberately deferred issues, so the same
+  issue is not re-reported review after review. The backlog is how a repo
+  keeps that record: a repo file, an external tracker, or none. New
+  out-of-scope findings are appended there. See <a href="#backlog-kinds">Backlog kinds</a>.</li>
+<li><strong>Wave</strong> -- one iteration of the review -&gt; fix -&gt; re-review cycle within a
+  partition. Fixes can introduce issues of their own, so a follow-up review
+  runs as a new wave, seeded with what the previous wave found and fixed. Waves
+  run sequentially; the CLI's <code>--wave</code> flag names a single kickoff invocation
+  -- one wave of one matrix cell.</li>
+<li><strong>Criteria chunk</strong> -- a repo-specific Markdown file of review judgment
+  (severity norms, "this pattern is intentional here", extra criteria) that is
+  appended to lane prompts. Frontmatter can scope a chunk to named lenses
+  and/or templates; unscoped chunks apply everywhere. See
+  <a href="#criteria-chunks">Criteria chunks</a>.</li>
+</ul>
+<h2 id="what-a-review-does">What a review does</h2>
+<p>A review is a pipeline. Small reviews collapse most of it; large ones use all of
+it. End to end:</p>
+<ol>
+<li><strong>Scope</strong> -- decide what to review (staged changes, dirty tree, a commit
+   range, an explicit file list, or the whole repo).</li>
+<li><strong>Partition x lens matrix</strong> -- the change is split into cohesive partitions
+   when its parts are better reviewed independently; each partition is reviewed
+   under one or more lenses. One review unit is dispatched per (partition x
+   applicable lens) cell, plus a seam review when partitions share edges.
+   Partitioning typically triggers above ~1000 changed LOC, but that figure is a
+   heuristic, not a floor: cohesion decides, and a smaller change with clearly
+   independent parts can partition too. A small cohesive change stays one cell.</li>
+<li><strong>Review</strong> -- each cell is reviewed by one or more provider-backed lanes (a
+   Claude lane and a Codex lane today). When both providers are available the
+   lanes run redundantly, covering the same scope from independent perspectives;
+   when one is missing or fails its preflight, the review degrades to a single
+   lane automatically.</li>
+<li><strong>Lane merge</strong> -- when more than one lane ran, their reports are merged into
+   one integrated report, with cross-lane deduplication and per-finding scope
+   classification. A single-lane run skips this merge; its report is marked
+   degraded (structurally canonical, but without cross-lane classification).</li>
+<li><strong>Global merge</strong> -- when a review spans more than one cell, every integrated
+   report is consolidated into a single canonical findings document. Single-cell
+   reviews skip this; their integrated report is already canonical.</li>
+<li><strong>Fix</strong> (optional, on explicit request) -- fixer agents apply the findings in
+   an isolated worktree, one fix per commit, re-validating each finding against
+   the current state before touching it.</li>
+<li><strong>Iterate</strong> (optional) -- re-review the changed files in a fresh wave, seeded
+   with what the previous wave found and fixed, until findings converge or a hard
+   cap is reached.</li>
+</ol>
+<p>Each phase runs in a fresh agent context. Review quality decays within a single
+long-running context, so a new context per phase keeps detection high.</p>
+<h3 id="diagram-how-the-concepts-relate">Diagram: how the concepts relate</h3>
+<p>Structure and cardinality, not execution order: how partitions, seams, lenses,
+templates, profiles, lanes, waves, the global merge, and the backlog relate.</p>
+<pre class="mermaid">
+%%{init: {"flowchart": {"rankSpacing": 65, "nodeSpacing": 45}} }%%
+flowchart TD
+    R["Review scope"]
+    P["Partition"]
+    SM["Seam"]
+    W["Wave"]
+    C["Cell: partition x lens"]
+    L["Lens"]
+    LN["Lane: claude, codex, merge"]
+    T["Template"]
+    PR["Profile"]
+    CC["Criteria chunk"]
+    GM["Global merge"]
+    CF["Canonical findings document"]
+    BL["Backlog"]
+
+    R --&gt;|"splits into 1..N"| P
+    P --&gt;|"cut creates"| SM
+    P --&gt;|"iterates over 1..3 waves"| W
+    W --&gt;|"each dispatches cells"| C
+    L --&gt;|"1..N apply per partition"| C
+    SM --&gt;|"reviewed as its own cell"| C
+    C --&gt;|"covered redundantly by"| LN
+    L --&gt;|"points at"| T
+    PR --&gt;|"bundles default"| T
+    T --&gt;|"drives"| LN
+    CC --&gt;|"scoped, appended to"| LN
+    LN --&gt;|"lane merge, then"| GM
+    GM --&gt;|"consolidates cells into"| CF
+    BL --&gt;|"consulted to classify"| GM
+    CF --&gt;|"appends new out-of-scope"| BL
+    CF -.-&gt;|"after fixes, seeds re-review"| W
+</pre>
+<h3 id="diagram-kickoff-to-merge">Diagram: kickoff to merge</h3>
+<p>The execution flow of one review, top to bottom; the dashed bypass is the
+single-cell collapse and the tail is the optional fix-and-iterate cycle.</p>
+<pre class="mermaid">
+flowchart TB
+    scope["Scope&lt;br&gt;staged, dirty, commit range,&lt;br&gt;file list, or whole repo"]
+    matrix{{"Partition x lens matrix&lt;br&gt;split into cohesive partitions,&lt;br&gt;one cell per partition x applicable lens"}}
+    scope --&gt; matrix
+
+    subgraph cell["Each partition x lens cell"]
+        direction TB
+        claude["Claude lane"]
+        codex["Codex lane"]
+        lanemerge["Lane merge&lt;br&gt;integrated report"]
+        claude --&gt; lanemerge
+        codex --&gt; lanemerge
+    end
+
+    seam["Seam cell&lt;br&gt;dispatched when the seam manifest&lt;br&gt;is non-empty; own lanes + lane merge"]
+
+    matrix --&gt;|"per partition x lens"| claude
+    matrix --&gt; codex
+    matrix --&gt;|"cross-partition edges"| seam
+
+    global["Global merge&lt;br&gt;consolidate every integrated report"]
+    lanemerge --&gt; global
+    seam --&gt; global
+
+    canonical["Canonical findings document&lt;br&gt;findings ranked P0-P3, scope-classified"]
+    global --&gt; canonical
+    lanemerge -.-&gt;|"single-cell review:&lt;br&gt;skip global merge"| canonical
+
+    backlog["Backlog&lt;br&gt;append new out-of-scope findings&lt;br&gt;to the durable record"]
+    canonical --&gt; backlog
+
+    fix["Fix, optional&lt;br&gt;fixer agents apply findings,&lt;br&gt;one commit per fix"]
+    canonical --&gt; fix
+
+    nextwave["Iterate, optional: a NEW WAVE&lt;br&gt;re-runs this whole flow&lt;br&gt;over the files the fixes changed"]
+    fix -.-&gt; nextwave
+</pre>
+<h2 id="consumption-modes">Consumption modes</h2>
+<p>The same codebase is delivered three ways. Pick by where you are running from.</p>
+<ul>
+<li><strong>Plugin (primary).</strong> Install the Claude Code plugin from the marketplace. The
+  <code>/multi-review</code> skill and the <code>multi-agent-review</code> CLI arrive together and are
+  versioned atomically -- no separate CLI install, no version skew between the
+  skill and the engine it drives. This is what most users want.</li>
+<li><strong>CLI-only (CI, Makefiles, non-Claude terminals).</strong> Install just the binary
+  with <code>uv tool install</code>. You get <code>multi-agent-review</code> and <code>review-summarize</code> on
+  <code>PATH</code>; you do not get the coordinating skill. Use this where there is no
+  Claude Code session to host the skill.</li>
+<li><strong>Development.</strong> Point <code>MULTI_AGENT_REVIEW_HOME</code> at a checkout of this repo.
+  Every shim honors that override first, so CLI edits in the checkout take effect
+  immediately with no reinstall.</li>
+</ul>
+<p>The repo README covers the exact install, update, and development commands for
+each mode; this guide stays focused on concepts and customization.</p>
+<h2 id="customization">Customization</h2>
+<p>All per-repo behavior lives in one directory, checked into the repo being
+reviewed. The skill and CLI read it at runtime; nothing is copied into the repo
+by an installer.</p>
+<pre><code>.multi-agent-review/
+  config.json            # wiring layer (declarative values)
+  criteria/*.md          # additive repo-specific review judgment (new)
+  prompt-templates.yaml  # optional replace-by-name overlay of packaged prompts
+</code></pre>
+<h3 id="configjson-the-wiring-layer">config.json (the wiring layer)</h3>
+<p>Declarative values with unambiguous right answers. A ready-to-copy example
+lives at <code>examples/multi-agent-review-config.example.json</code>; copy it to
+<code>.multi-agent-review/config.json</code> (or run <code>multi-agent-review init</code> to scaffold
+the same schema in place). The full schema:</p>
+<pre><code class="language-json">{
+  &quot;config_version&quot;: 2,
+  &quot;cli_path&quot;: &quot;./bin/multi-agent-review&quot;,
+  &quot;worktree_root&quot;: &quot;.review-worktrees&quot;,
+  &quot;review_standard_path&quot;: null,
+  &quot;default_lens&quot;: null,
+  &quot;backlog&quot;: null
+}
+</code></pre>
+<ul>
+<li><code>config_version</code> -- schema version, currently <code>2</code>. The skill checks it on every
+  invocation. If it is missing or lower than <code>2</code>, the skill offers to migrate the
+  file forward. If it is higher than <code>2</code>, the config came from a newer plugin
+  than the installed skill; update the plugin (<code>/plugin update</code>) rather than
+  editing the version down. This check replaces the silent config drift the older
+  copy-based distribution suffered.</li>
+<li><code>cli_path</code> -- path to the <code>multi-agent-review</code> binary. Optional; when unset the
+  skill resolves the CLI from the installed plugin, then <code>PATH</code>, then a consumer
+  <code>./bin/</code> shim.</li>
+<li><code>worktree_root</code> -- directory under which both the engine's isolated review
+  worktrees AND the skill's fix worktrees are created, plus the cleanup that
+  manages them (default <code>.review-worktrees</code>, relative to the repo root).</li>
+<li><code>review_standard_path</code> -- path to a project review-standard document (coding
+  standards, review checklists) fed to reviewers. Default <code>null</code>.</li>
+<li><code>default_lens</code> -- the lens applied when the user does not name one. Default
+  <code>null</code> (fall through to the catalog default, then the packaged default). See
+  <a href="#lenses">Lenses</a>.</li>
+<li><code>backlog</code> -- how the project tracks its durable backlog. Default <code>null</code> (not yet
+  resolved). See <a href="#backlog-kinds">Backlog kinds</a>.</li>
+</ul>
+<p>Every key except <code>config_version</code> is optional with a sensible default. Keys whose
+name begins with <code>_</code> are inline documentation written by <code>init</code> and are ignored.</p>
+<p>Composition is <strong>additive by default, replace by name</strong>: repo judgment chunks
+append to the built-in prompts, and a repo overlay entry whose name matches a
+packaged entry replaces it.</p>
+<h4 id="diagram-how-customization-layers">Diagram: how customization layers</h4>
+<p>Thick edge = replace by name; dashed edge = additive append. The config.json
+wiring layer neither replaces nor appends prompt text -- it selects and injects.</p>
+<pre class="mermaid">
+flowchart TB
+    PKG["Packaged catalog&lt;br&gt;(prompt-templates.yaml in the package)"]
+    OVR["Repo overlay&lt;br&gt;(.multi-agent-review/prompt-templates.yaml)"]
+    CAT["Effective catalog&lt;br&gt;(templates, profiles, lenses)"]
+    CFG["config.json&lt;br&gt;(wiring layer)"]
+    TPL["Selected lens template&lt;br&gt;(built-in content)"]
+    CRIT["Criteria chunks&lt;br&gt;(.multi-agent-review/criteria/*.md)"]
+    BLG["Backlog digest"]
+    PROMPT["Lane prompt"]
+
+    PKG --&gt;|"base"| CAT
+    OVR ==&gt;|"replaces by name"| CAT
+    CAT --&gt;|"lens template"| TPL
+    CFG --&gt;|"default_lens selects"| TPL
+    TPL --&gt; PROMPT
+    CRIT -.-&gt;|"appends (additive)&lt;br&gt;frontmatter scoping"| PROMPT
+    CFG --&gt;|"backlog"| BLG
+    BLG --&gt;|"injects digest"| PROMPT
+
+    classDef base fill:#eef2ff,stroke:#5566aa,color:#111;
+    classDef repo fill:#e8f7ec,stroke:#4a8a5a,color:#111;
+    classDef wire fill:#fff6da,stroke:#997711,color:#111;
+    class PKG,CAT,TPL base;
+    class OVR,CRIT repo;
+    class CFG,BLG wire;
+</pre>
+<h3 id="lenses">Lenses</h3>
+<p>A lens is a named review discipline. The catalog ships packaged lenses (general
+correctness is the default; security and others may be present) and any repo can
+add or replace lenses through the overlay. Enumerate the effective catalog:</p>
+<pre><code class="language-bash">multi-agent-review list-lenses --output json
+</code></pre>
+<p>Each entry reports its name, description, keywords, review template, an optional
+merge template, and its source layer (<code>packaged</code> or <code>project</code>). Project lenses --
+those you define in <code>.multi-agent-review/prompt-templates.yaml</code> -- show
+<code>source: project</code> and either add a new lens or replace a packaged one by name.</p>
+<p><code>config.json</code>'s <code>default_lens</code> names the lens applied when the user does not
+request one. It is read by the review skill (the coordinating agent), not by the
+CLI: at dispatch the skill selects the matching lens templates and passes
+<code>--lens &lt;name&gt;</code> so any lens-scoped criteria chunks apply. When the config key is
+<code>null</code>, the skill falls through to the catalog-level <code>default_lens</code>, then to the
+packaged default template.</p>
+<p>When you ask for a lens that matches no catalog entry, the skill never silently
+picks a near miss. It offers two paths: a one-off (inject your request verbatim
+as a free-text directive into the default lens) or a durable one (draft a new
+lens into the repo overlay so it becomes a version-controlled team artifact).
+The CLI enforces the same discipline: <code>kickoff --lens &lt;name&gt;</code> rejects a name
+missing from the catalog with exit 2 and the list of available lenses, instead
+of silently running a plain review with no lens-scoped criteria.</p>
+<h3 id="backlog-kinds">Backlog kinds</h3>
+<p>The backlog is the durable record of known, deliberately deferred issues. It is
+consulted at review time so findings can be classified three ways -- in-scope,
+out-of-scope (new pre-existing issues), and known (already tracked) -- and it is
+where new out-of-scope findings are recorded so they land somewhere durable
+instead of an ephemeral per-review file.</p>
+<p><code>config.json</code>'s <code>backlog</code> key chooses one of three kinds. Like <code>default_lens</code>, it
+is read by the skill, not the CLI.</p>
+<ul>
+<li><code>{"kind": "file", "path": "BACKLOG.md"}</code> -- a backlog file at the repo root.
+  <strong>Fully automated.</strong> The CLI digests the file into review and merge prompts via
+  <code>--backlog-path</code>, enabling the three-way classification, and the skill appends
+  new out-of-scope findings via <code>multi-agent-review backlog-append</code> (append-only,
+  deduplicated by slug, safe to re-run). Choose this when your backlog is a file
+  in the repo.</li>
+<li><code>{"kind": "custom", "instructions": "..."}</code> -- an external tracker (Jira,
+  Notion, ...). <strong>Most flexible, least automated.</strong> The skill follows your
+  free-form instructions to query the tracker, composes the digest itself and
+  injects it via the <code>known_backlog_md</code> template variable, and pushes new entries
+  per your instructions. Choose this when the source of truth lives outside the
+  repo.</li>
+<li><code>{"kind": "none"}</code> -- no durable backlog. New out-of-scope findings land only in
+  the ephemeral per-review artifact and nothing persists across reviews.
+  <strong>Simplest.</strong> Choose this when you do not want a durable backlog; the skill
+  never re-asks.</li>
+</ul>
+<p>When <code>backlog</code> is <code>null</code>, the skill looks for a root <code>backlog.md</code>
+(case-insensitive; <code>BACKLOG.md</code> is the common spelling) via
+<code>multi-agent-review backlog-digest</code>, persists <code>kind: file</code> if it finds one, and
+otherwise asks you once.</p>
+<h3 id="criteria-chunks">Criteria chunks</h3>
+<p>Criteria chunks are the primary customization surface, because review
+customization is judgment-shaped prose, not config values. Drop Markdown files
+into <code>.multi-agent-review/criteria/</code>; their bodies are appended to lane prompts
+after the built-in template content. Use them for domain severity norms,
+"this pattern is intentional here, do not flag it" guidance, and extra criteria.</p>
+<ul>
+<li>Files are discovered as <code>criteria/*.md</code>, sorted by filename, and appended in
+  that order (name them <code>10-...</code>, <code>20-...</code> to control ordering). A file whose
+  name does not end in <code>.md</code> -- for example the <code>example.md.disabled</code> that <code>init</code>
+  writes -- is never discovered, so it injects nothing until you rename it.</li>
+<li>Optional leading YAML frontmatter scopes a chunk:</li>
+</ul>
+<p>```markdown</p>
+<hr>
+<p>lenses: [security]
+  templates: [review.security]</p>
+<hr>
+<p>Treat any string interpolation into a shell command as P0 here.
+  ```</p>
+<p>A scoped axis matches only when the lane's value is named; an unscoped axis
+  (omitted) always matches. A chunk with no frontmatter applies to every lane. A
+  lens-scoped chunk requires the skill to pass <code>--lens</code> at dispatch (it does),
+  and never applies to a lane that has no lens.
+- Malformed frontmatter is never silently dropped: the chunk degrades to unscoped
+  (applies everywhere) and a warning is printed, so your prose still reaches the
+  reviewers.</p>
+<h3 id="prompt-template-overlay">Prompt-template overlay</h3>
+<p><code>.multi-agent-review/prompt-templates.yaml</code> is the rarer "a built-in prompt is
+wrong for us" surface. The packaged catalog is the base; your overlay merges per
+key over <code>templates</code>, <code>profiles</code>, and <code>lenses</code>, and a repo key that matches a
+packaged key replaces it. Define only the entries you are adding or changing --
+everything else is inherited, so packaged fixes keep flowing.</p>
+<p>Every packaged review, merge, fix, and integrate template carries a
+report-hygiene instruction telling the agent to write plain ASCII punctuation
+only. An overlay that fully replaces one of these templates should keep that
+instruction.</p>
+<h2 id="lifecycle-commands-init-and-doctor">Lifecycle commands: init and doctor</h2>
+<ul>
+<li><code>multi-agent-review init</code> scaffolds <code>.multi-agent-review/</code> in the current repo:
+  a commented <code>config.json</code> (with <code>config_version: 2</code> and all keys documented
+  inline) and a disabled example criteria chunk (<code>criteria/example.md.disabled</code>).
+  It never overwrites existing files, prints one <code>created</code>/<code>skipped</code> line per
+  file, and is safe to re-run. <code>--worktree &lt;dir&gt;</code> targets a repo other than the
+  current directory.</li>
+</ul>
+<p><code>bash
+  multi-agent-review init</code></p>
+<ul>
+<li><code>multi-agent-review doctor</code> preflights the prerequisites no marketplace can
+  install: the <code>claude</code> and <code>codex</code> CLIs on <code>PATH</code>, Codex MCP configuration in
+  <code>~/.codex/config.toml</code>, <code>uv</code>, and git worktree support; it also warns when the
+  <code>CLAUDECODE</code> sandbox override will be needed. The skill runs it on first use in
+  a repo and surfaces any failure with fix instructions instead of failing
+  mid-review.</li>
+</ul>
+<p>The MCP check validates that Codex can actually use its config, not merely
+  that one exists. When the <code>codex</code> CLI is on <code>PATH</code>, doctor runs two probes,
+  each bounded by a 10-second timeout, matching the two states that degrade a
+  real kickoff's codex lane to claude-only (<code>mcp_failure</code>):</p>
+<ul>
+<li><strong>Load</strong>: <code>codex mcp list --json</code>. A failure here warns with repair
+    guidance -- no <code>--mcp-mode</code> setting can bypass a config Codex cannot load,
+    because kickoff's own MCP discovery is that same command.</li>
+<li><strong>Override-apply</strong>: the same listing under the
+    <code>-c mcp_servers.&lt;name&gt;.enabled=false</code> overrides a default (disable-all)
+    kickoff emits for every configured server. Codex validates config more
+    strictly at override-apply time, so a config that lists fine (for example
+    one carrying an invalid server transport) can still refuse to start under
+    kickoff's overrides. This failure warns with the allowlist escape hatch --
+    <code>--mcp-mode allowlist --mcp-allow &lt;every configured server&gt;</code> plus the
+    matching merge-lane flags -- which works precisely because a full
+    allowlist emits zero overrides.</li>
+</ul>
+<p>Without <code>codex</code> on <code>PATH</code> the check falls back to a static parse of
+  <code>~/.codex/config.toml</code>.</p>
+<p><code>bash
+  multi-agent-review doctor --output json</code></p>
+<p>JSON output is <code>{"ok": &lt;bool&gt;, "checks": [{"name", "status", "detail", "fix"}]}</code>
+  with each <code>status</code> one of <code>ok</code>, <code>warn</code>, or <code>fail</code>. The exit code is non-zero
+  only when a check fails; a warning (for example the sandbox advisory) does not
+  block.</p>
+<h2 id="template-resolution">Template resolution</h2>
+<p>The prompt-template catalog for a review resolves as a layered overlay: the
+catalog packaged with <code>multi_agent_review</code> is always the base, and one
+project-level catalog overlays it (overlay entries win on name collision;
+<code>templates</code>, <code>profiles</code>, and <code>lenses</code> merge per key, while single-valued keys
+override only when the overlay sets them). The overlay is resolved in this order,
+first hit wins:</p>
+<ol>
+<li><code>--template-config &lt;path&gt;</code> (explicit CLI override).</li>
+<li><code>&lt;worktree&gt;/.multi-agent-review/prompt-templates.yaml</code> (the repo overlay
+   above).</li>
+<li><code>&lt;worktree&gt;/libs/multi_agent_review/prompt-templates.yaml</code> (legacy monorepo
+   location, kept for compatibility).</li>
+</ol>
+<p>With no overlay, the packaged catalog applies unchanged.</p>
+<h2 id="where-to-go-next">Where to go next</h2>
+<ul>
+<li><strong>Repo README</strong> -- install, update, development, and deployment workflows for
+  all three consumption modes.</li>
+<li><strong><code>SKILL.md</code></strong> (this file's neighbor, <code>skills/multi-review/SKILL.md</code>) -- the full
+  coordinator contract the skill follows: scope resolution, dispatch matrix, fix
+  coordination, convergence.</li>
+<li><strong><code>references/help.md</code></strong> -- the help-mode dispatch guide the skill loads for
+  <code>/multi-review help</code>.</li>
+<li><strong><code>references/partitioning-strategy.md</code></strong> -- the logical clustering procedure,
+  seam manifest schema, canonical findings document contract, and backlog format.</li>
+<li><strong><code>references/template-extension-spec.md</code></strong> -- the template variable interface,
+  injection patterns, and lens catalog schema.</li>
+<li><strong><code>references/fix-worktree-pattern.md</code></strong>,
+  <strong><code>references/fix-discipline.md</code></strong> -- the fix lifecycle: worktree topology,
+  lane isolation, commit discipline.</li>
+<li><strong><code>references/convergence-evidence.md</code></strong> -- the empirical thresholds behind the
+  convergence rules.</li>
+</ul>
+<p>You can always ask the skill for a live, repo-aware answer with <code>/multi-review help</code>
+(or <code>/multi-review help lenses</code>, <code>/multi-review help backlog</code>, <code>/multi-review help config</code>).</p>
+<!-- Mermaid renders the <pre class="mermaid"> blocks above. Loaded from a CDN,
+     so diagrams require network access when the page is opened in a browser;
+     the rest of the guide reads fine offline. Pinned to the v11 major line for
+     stable rendering. -->
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: true });</script>
+</body>
+</html>

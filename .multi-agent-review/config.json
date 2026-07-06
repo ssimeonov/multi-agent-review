@@ -1,0 +1,21 @@
+{
+  "_comment": [
+    "multi-agent-review per-repo configuration.",
+    "Keys beginning with '_' are ignored by the loader.",
+    "config_version distinguishes this schema from versionless legacy files.",
+    "cli_path: how the skill invokes the CLI shim in this repo.",
+    "worktree_root: directory under which isolated review worktrees are created.",
+    "review_standard_path: optional path to a repo review-standard document.",
+    "default_lens: optional lens name selected when the caller names none.",
+    "backlog: optional {kind, path} wiring for durable-backlog integration."
+  ],
+  "config_version": 2,
+  "cli_path": "./bin/multi-agent-review",
+  "worktree_root": ".review-worktrees",
+  "review_standard_path": null,
+  "default_lens": null,
+  "backlog": {
+    "kind": "file",
+    "path": "BACKLOG.md"
+  }
+}

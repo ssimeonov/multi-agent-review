@@ -1,0 +1,8 @@
+{
+  "config_version": 2,
+  "cli_path": "./bin/multi-agent-review",
+  "worktree_root": ".review-worktrees",
+  "review_standard_path": null,
+  "default_lens": null,
+  "backlog": null
+}

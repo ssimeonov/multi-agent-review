@@ -1,0 +1,25 @@
+{
+  "name": "multi-agent-review",
+  "description": "Self-hosted marketplace for the multi-agent-review plugin.",
+  "owner": {
+    "name": "Simeon Simeonov"
+  },
+  "plugins": [
+    {
+      "name": "multi-agent-review",
+      "source": "./",
+      "description": "Dual-lane (claude + codex) multi-agent code review orchestration, bundled with its CLI engine.",
+      "homepage": "https://github.com/ssimeonov/multi-agent-review",
+      "repository": "https://github.com/ssimeonov/multi-agent-review",
+      "license": "MIT",
+      "keywords": [
+        "code-review",
+        "claude",
+        "claude-code-plugin",
+        "codex",
+        "multi-agent",
+        "ai"
+      ]
+    }
+  ]
+}

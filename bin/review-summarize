@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Thin argv-passthrough wrapper around the `review-summarize` console script.
+#
+# Resolution order (first match wins):
+#   1. MULTI_AGENT_REVIEW_HOME set -> dev override. Run the CLI from that
+#      checkout so an editor-open source tree is always what executes.
+#   2. CLAUDE_PLUGIN_ROOT set -> the shim is running from an installed plugin.
+#      Run the CLI from the plugin's bundled source. uv's environment (venv +
+#      cache) is ALWAYS redirected outside CLAUDE_PLUGIN_ROOT, which Claude Code
+#      wipes and rebuilds on every update (and may be read-only in cache
+#      installs). It is directed under CLAUDE_PLUGIN_DATA when Claude Code
+#      provides it, otherwise under a stable per-plugin dir in the XDG data home.
+#      uv is run with --frozen here: the plugin ships a committed uv.lock and
+#      the root is replaceable/read-only, so uv must not re-resolve or rewrite
+#      lock state. Development checkouts (modes 1 and 3) stay flexibly relockable.
+#   3. Neither set -> self-locating checkout mode. Resolve the repo root from
+#      this script's own location and run the CLI from there (running from a
+#      clone).
+set -euo pipefail
+
+ENTRYPOINT="review-summarize"
+# Extra `uv run` flag, set only in plugin mode (see resolution order above).
+UV_LOCK_FLAG=""
+
+if [ -n "${MULTI_AGENT_REVIEW_HOME:-}" ]; then
+  PROJECT_DIR="$MULTI_AGENT_REVIEW_HOME"
+elif [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+  PROJECT_DIR="$CLAUDE_PLUGIN_ROOT"
+  # uv state must NEVER land under CLAUDE_PLUGIN_ROOT (replace-on-update, maybe
+  # read-only). Use CLAUDE_PLUGIN_DATA when provided, else a stable per-plugin
+  # dir under the XDG data home. Set both uv env vars unconditionally so the
+  # unset-CLAUDE_PLUGIN_DATA case cannot silently fall back to uv's defaults.
+  PLUGIN_DATA_DIR="${CLAUDE_PLUGIN_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/multi-agent-review}"
+  export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$PLUGIN_DATA_DIR/venv}"
+  export UV_CACHE_DIR="${UV_CACHE_DIR:-$PLUGIN_DATA_DIR/uv-cache}"
+  # Fail loudly under `set -e` if the data dir cannot be created: a missing dir
+  # would send uv state back into the plugin root, the exact leak we prevent.
+  mkdir -p "$PLUGIN_DATA_DIR"
+  # Pin resolution against the shipped uv.lock; never relock from the plugin root.
+  UV_LOCK_FLAG="--frozen"
+else
+  SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+  PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
+
+exec uv run ${UV_LOCK_FLAG:+$UV_LOCK_FLAG} --project "$PROJECT_DIR" "$ENTRYPOINT" "$@"

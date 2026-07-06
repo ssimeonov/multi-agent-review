@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "multi-agent-review"
+version = "0.3.1"
+description = "Multi-agent code review stack: dual-lane review orchestration for claude/codex CLIs"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+multi-agent-review = "multi_agent_review.cli:main"
+review-summarize = "multi_agent_review.summarize:main"
+
+# Dev tools are version-pinned so the lint/type baselines stay comparable
+# across machines and over time. Bump the pins deliberately, in their own
+# change, so baseline shifts never mix into feature diffs.
+[dependency-groups]
+dev = [
+    "pytest==9.0.2",
+    "ruff==0.15.4",
+    "mypy==1.19.1",
+    "types-PyYAML",
+    # Docs build: renders skills/multi-review/references/USER-GUIDE.md -> .html.
+    # Pinned because the generated HTML is committed and drift-checked -- a
+    # different Markdown version would change the output and fail the check
+    # (src/multi_agent_review/tests/test_user_guide_drift.py). Bump this and
+    # regenerate the HTML in the same commit.
+    "markdown==3.7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "src/multi_agent_review",
+]
+exclude = ["**/tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["src", "tests"]
+addopts = "-m 'not integration'"
+markers = [
+    "integration: end-to-end tests that invoke real agent CLIs (excluded by default)",
+]

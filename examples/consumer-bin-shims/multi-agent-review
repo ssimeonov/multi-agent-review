@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Consumer shim for multi-agent-review. Copy this into your repo's bin/.
+# mar-consumer-shim-marker: multi-agent-review
+#
+# Resolution order (first match wins):
+#   1. MULTI_AGENT_REVIEW_HOME set -> dev override. Run the CLI straight from
+#      that checkout via uv (live source, no reinstall needed).
+#   2. The first NON-SHIM `multi-agent-review` on PATH -> exec it. This is the
+#      uv-tool-installed binary; sibling copies of this shim on PATH are
+#      skipped so the scan reaches it.
+#   3. Neither available -> exit 127 with an install hint.
+#
+# Multi-repo PATH chains: two repos that each add their bin/ to PATH put two
+# COPIES of this shim on PATH. Every copy carries the marker line above, so the
+# scan below identifies sibling copies and skips PAST them to the first real
+# (non-shim) executable. Delegation therefore still reaches a uv-tool install
+# sitting behind other consumers' shims, instead of dead-ending on the first
+# sibling shim.
+#
+# The retired sibling-checkout convention is gone: consumers no longer clone
+# multi-agent-review next to their repo. Install the CLI once with uv, or
+# point MULTI_AGENT_REVIEW_HOME at a checkout for development.
+set -euo pipefail
+
+ENTRYPOINT="multi-agent-review"
+SHIM_MARKER="mar-consumer-shim-marker: multi-agent-review"
+
+print_install_hint() {
+  echo "error: multi-agent-review is not installed." >&2
+  echo "Install it with uv, then re-run:" >&2
+  echo "  uv tool install git+<multi-agent-review-repo-url>" >&2
+  echo "  # or from a local checkout:" >&2
+  echo "  uv tool install /path/to/multi-agent-review" >&2
+  echo "Or set MULTI_AGENT_REVIEW_HOME to a checkout for development." >&2
+}
+
+if [ -n "${MULTI_AGENT_REVIEW_HOME:-}" ]; then
+  exec uv run --project "$MULTI_AGENT_REVIEW_HOME" "$ENTRYPOINT" "$@"
+fi
+
+# Last-resort loop breaker. Sibling shims are normally skipped by marker
+# detection in the scan below, so this shim never execs another shim in the
+# common case. The guard only fires if a sibling copy could not be READ (e.g.
+# permissions), was exec'd as a fallback, and scanned back to a shim: seeing
+# the guard already set on entry means we have looped, so stop with the hint
+# instead of looping forever. It is dropped before exec-ing a CONFIRMED
+# readable non-shim binary, so a normally-installed CLI never inherits it; the
+# guard is only ever set for an UNVERIFIABLE unreadable candidate (see the scan
+# below), where breaking the loop takes priority.
+if [ -n "${MAR_SHIM_GUARD_MULTI_AGENT_REVIEW:-}" ]; then
+  print_install_hint
+  exit 127
+fi
+
+# Scan PATH for the real binary, skipping this shim itself and any sibling
+# copies (identified by the marker line) so a consumer bin/ dir on PATH does
+# not dead-end the scan or cause an exec loop.
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+while IFS= read -r candidate; do
+  resolved="$(readlink -f "$candidate" 2>/dev/null || echo "$candidate")"
+  if [ "$resolved" = "$SELF" ]; then
+    continue
+  fi
+  if [ -r "$resolved" ] && grep -q "$SHIM_MARKER" "$resolved" 2>/dev/null; then
+    # A sibling copy of this consumer shim. Skip it and keep scanning so the
+    # real install behind other repos' shims is still reached.
+    continue
+  fi
+  if [ -r "$resolved" ]; then
+    # First readable non-shim executable: the real CLI. Drop the guard so it
+    # never leaks into the real process environment.
+    unset MAR_SHIM_GUARD_MULTI_AGENT_REVIEW
+    exec "$candidate" "$@"
+  fi
+  # Unreadable candidate: cannot confirm whether it is a sibling shim or the
+  # real CLI. Exec it as a last resort with the guard set ONLY for this exec
+  # (via env, so the shim's own environment is never mutated), so an unreadable
+  # sibling shim that scans back here cannot loop forever. If the candidate is
+  # actually a real-but-unreadable CLI it inherits the guard for that one run --
+  # an accepted edge case for an unreadable install; the confirmed-readable path
+  # above never leaks it.
+  exec env MAR_SHIM_GUARD_MULTI_AGENT_REVIEW=1 "$candidate" "$@"
+done < <(type -aP "$ENTRYPOINT" 2>/dev/null || true)
+
+print_install_hint
+exit 127
