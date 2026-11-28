@@ -108,6 +108,8 @@ def classify_failure_reason(
         return "lane_config_error"
     if exit_code == "22":
         return "cli_missing_or_bad_path"
+    if exit_code == "28":
+        return "permission_mode_unavailable"
     if exit_code == "24":
         return "lane_launch_os_error"
     if exit_code == "23":

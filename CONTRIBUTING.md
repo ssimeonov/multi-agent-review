@@ -43,8 +43,14 @@ The shim resolves where to run the CLI from in this order (first match wins):
 2. `CLAUDE_PLUGIN_ROOT` is set -- the shim is running from an installed plugin;
    it runs the CLI from the plugin's bundled source with its uv state redirected
    outside the plugin root.
-3. Neither is set -- self-locating checkout mode, the normal case when you run
-   the shim from a clone.
+3. Neither is set -- the shim locates itself. A tree with `.git` is a checkout
+   and runs from source, the normal case when you run the shim from a clone. Any
+   other tree is an installed plugin, handled as in 2, because a skill's shell
+   commands do not receive `CLAUDE_PLUGIN_ROOT`.
+
+An installed plugin's environment is built on the first run after an install or
+update, then run directly without uv. That first run has to write outside the
+plugin root, so a sandboxed session needs the sandbox disabled for it.
 
 ### MULTI_AGENT_REVIEW_HOME dev override
 
@@ -62,27 +68,30 @@ This is the fastest loop for iterating on CLI code
 
 ### Testing plugin and skill behavior locally
 
-The CLI dev override does not cover the `/multi-review` skill, because Claude
-Code serves skill files from a cache copy, not from your working tree. To
-exercise the skill locally, add the checkout itself as a local marketplace and
-install from it:
+The CLI dev override does not cover the `/multi-review` skill, which Claude Code
+loads from the installed plugin. To exercise the skill in your working tree, run
+these from inside the checkout:
 
-```
-/plugin marketplace add /path/to/multi-agent-review
-/plugin install multi-agent-review@multi-agent-review
-```
-
-**Cache-copy gotcha.** Installed plugins are cache copies. Edits to skill files
-(`skills/multi-review/**`) do *not* propagate until you refresh that cache.
-Force a reinstall (or update the marketplace) after editing skill Markdown:
-
-```
-/plugin install multi-agent-review@multi-agent-review --force
+```bash
+claude plugin marketplace add --scope local /path/to/multi-agent-review
+claude plugin install multi-agent-review@multi-agent-review --scope local
 ```
 
-CLI edits are not subject to this gotcha -- the `MULTI_AGENT_REVIEW_HOME` dev
-override (or, in plugin mode, the shim running the bundled source) covers them.
-The cache refresh is specifically about skill Markdown.
+Keep `--scope local`. Both commands default to user scope, which would point
+every repo on the machine at your working tree, uncommitted edits included. Local
+scope applies only inside this checkout and writes only to the gitignored
+`.claude/settings.local.json`.
+
+If the plugin is also installed from another marketplace, turn that copy off for
+this checkout, so that only one `multi-agent-review` is active here:
+
+```bash
+claude plugin disable multi-agent-review@<marketplace> --scope local
+```
+
+Claude Code reads a local marketplace straight from the folder, so skill edits
+(`skills/multi-review/**`) reach the next session with no reinstall. A running
+session keeps the skill it loaded.
 
 ## Tests
 
@@ -108,21 +117,26 @@ CLI/auth requirements, and how missing CLIs skip rather than fail.
 
 ## Quality gate
 
-Contributions must introduce **no NEW** ruff or mypy findings relative to the
-current baselines:
+Contributions must introduce **no NEW** ruff or mypy findings:
 
 ```bash
 uv run ruff check src
-uv run mypy src
+uv run python scripts/mypy_baseline.py
 ```
 
-There is no separate baseline file. The baseline is the current state of the
-tree checked with the dev tools pinned in `pyproject.toml` (ruff, mypy, and
-pytest are all version-pinned there so results stay comparable across
-machines). Both tools carry a set of pre-existing findings inherited from the
-tool's origin; the gate for a change is that it adds none of its own, not that
-it drives the counts to zero. If your change happens to clear some pre-existing
-findings, that is welcome, but it is not required.
+The dev tools are version-pinned in `pyproject.toml` (ruff, mypy, and pytest)
+so results stay comparable across machines. `ruff check src` is clean and must
+stay clean. `mypy src` carries a set of pre-existing findings inherited from
+the tool's origin, recorded in `scripts/mypy-baseline.txt`;
+`scripts/mypy_baseline.py` runs mypy and fails only on findings that are not in
+that baseline. Findings are matched by file, error code, and message, ignoring
+line numbers, so unrelated edits that shift lines do not trip it. The gate for
+a change is that it adds no findings of its own, not that it drives the count
+to zero. If your change happens to clear some pre-existing findings, that is
+welcome but not required; the script will then ask you to refresh the baseline
+in the same change (`uv run python scripts/mypy_baseline.py --update`) so the
+fix cannot silently regress. Run mypy on Python 3.11 (the minimum supported
+version, which CI uses), since its output depends on the target Python.
 
 `uv run pytest` also runs a drift check on the generated user-guide HTML
 (`USER-GUIDE.html` is a committed artifact). If you edit
@@ -132,6 +146,27 @@ in the same change:
 ```bash
 scripts/build-user-guide.sh
 ```
+
+## Continuous integration
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and on
+pushes to `main`. It installs exactly the committed `uv.lock` (`uv sync
+--locked`, which also fails if `pyproject.toml` has drifted from the lock) and
+runs:
+
+- **Lint and gates** (Linux, Python 3.11): `ruff check src`, the mypy baseline
+  gate above, `scripts/release-preflight.sh` (the internal-marker sweep, so a
+  leak is caught at PR time rather than at release time), ShellCheck over
+  `bin/*`, `scripts/*.sh`, and `examples/consumer-bin-shims/*`, and actionlint
+  over the workflow files.
+- **Unit tests**: `uv run pytest -m "not integration"` on Linux with Python
+  3.11 and 3.14, and on macOS with Python 3.14 (for the shims' portability
+  claims).
+
+CI never runs the paid integration tier and needs no secrets. Every step is a
+plain command you can copy from the workflow file and run locally. The unit
+tests must pass on a machine with no `claude` or `codex` CLI installed; mock
+the CLI seams rather than depending on a local install.
 
 ## Pull requests
 

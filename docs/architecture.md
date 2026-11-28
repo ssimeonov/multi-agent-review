@@ -109,7 +109,10 @@ the composition rule is uniform: **additive by default, replace by name.**
   is the default, how the backlog is tracked, where review worktrees go, which
   review-standard document to feed reviewers. It carries a `config_version` the
   skill checks on every invocation, so a schema move surfaces as an explicit
-  migration offer instead of silent drift.
+  migration offer instead of silent drift. Because every clone reads the same
+  checked-in file, it holds only machine-independent values: machine-local
+  facts, such as where the CLI lives on this machine, are resolved at run time
+  and never written back.
 - **Criteria chunks** (Markdown) are the primary customization surface, because
   review customization is judgment-shaped prose, not config values. Their bodies
   append to lane prompts; optional frontmatter scopes a chunk to named lenses or
@@ -212,6 +215,10 @@ review agent or a rendered manual prompt. Any review is better than no review, a
 a cross-model single lane still preserves a large fraction of the dual-lane value.
 The rule is that degradation is always reported as such; the system never silently
 downgrades to a lesser review while presenting it as the full one.
+
+The same rule covers models. Lanes follow each vendor's latest top model without
+naming a version, and every review records what actually ran, so a lane that could
+not get the latest model is visible rather than assumed away.
 
 ## Component roles
 

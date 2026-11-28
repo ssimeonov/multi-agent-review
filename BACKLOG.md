@@ -83,14 +83,6 @@ Conventions (for sessions adding or resolving items):
 - Risk: Kickoffs fail on machines with cwd-state-writing MCP servers configured, with a misleading worktree_modified diagnosis; users burn time suspecting the review agents. The integration suite works around it by excluding such servers from its allowlist (tests/integration/conftest.py _CWD_STATE_WRITING_MCP_SERVERS), but real consumers get no such protection.
 - Fix direction: Pick one or more: (1) lane worktree-integrity guard gains a configurable exclusion set (config.json key or CLI flag) for known agent-tooling state dirs, defaulting to a small curated list; (2) doctor detects configured MCP servers known to write cwd state and warns with allowlist guidance; (3) document MCP allowlist hygiene (allowlist only review-relevant servers) in the USER-GUIDE customization section.
 
-### init-cli-path-consumer-default
-
-- Origin: Phase 7 E2E-1 plugin-path verification 2026-07-05, caveat C1 (tmp/e2e-plugin-report.md)
-- Severity: P3
-- Problem: multi-agent-review init writes cli_path: ./bin/multi-agent-review into the scaffolded config. That path is correct for consumers who copy the bin/ shims, but does not exist in a plugin-only consumer repo; skill CLI discovery validates runnability and falls through to the bundled plugin shim, so reviews work, but the config value is misleading to anyone reading it.
-- Risk: Consumers debugging CLI resolution follow the config to a nonexistent path; confusion, not breakage.
-- Fix direction: Either scaffold cli_path as null with a _comment explaining both consumption modes (bin/ shims vs installed plugin discovery), or have init detect a bin/ shim and only then write the path.
-
 ### output-root-in-worktree-guard-confusion
 
 - Origin: Phase 7 E2E-1 plugin-path verification 2026-07-05, caveat C2 (tmp/e2e-plugin-report.md)
@@ -115,4 +107,141 @@ Conventions (for sessions adding or resolving items):
 - Risk: Contradictory validation signals for one mistake -- the CLI accepts a lens the run then rejects; narrow UX trap, loud failure. The divergence class predates lens validation (overlay prompt content already differed the same way) but is now user-visible as two different error surfaces.
 - Fix direction: Make one catalog authoritative in that mode (skip origin-side CLI lens validation when --review-worktree is set, or thread the CLI-loaded catalog through KickoffConfig.template_catalog); at minimum, extend the unknown_lens failure message to note that an uncommitted overlay lens is invisible to the detached review worktree. Add a kickoff test for an origin-only uncommitted overlay lens with --review-worktree.
 
+### allowlist-off-list-plugin-server
+
+- Origin: Codex plugin MCP fix (2026-11-06), left out of that change's scope on purpose
+- Severity: P3
+- Problem: _build_codex_mcp_overrides in runner.py turns the Codex plugin system off only in disable-all mode. In allowlist mode plugins stay on, so a plugin-provided server missing from --mcp-allow still gets `-c mcp_servers.<name>.enabled=false`, which Codex rejects with `invalid transport` because config.toml declares no transport for it.
+- Risk: An allowlist user with any Codex plugin server must name that server too, or the Codex lane fails preflight and the review drops to claude-only. Doctor does not predict this, because _doctor_codex_mcp_check probes only the default disable-all overrides.
+- Fix direction: In allowlist mode, tell declared servers from plugin-provided ones by comparing discovery with plugins on and off. Turn plugins off when no allowlisted server is plugin-provided; otherwise decide how to exclude an off-list plugin server, since an enabled=false override cannot. Add runner tests for both cases.
+
+### full-allowlist-still-rejects-unsafe-server-names
+
+- Origin: review codex-plugin-fix (2026-11-06)
+- Severity: P3
+- Problem: _build_codex_mcp_overrides in runner.py calls _codex_override_key(server) before deciding whether the server needs an override, so a name such as my.server raises LaneMcpDiscoveryError even when it is allowlisted and no override would be emitted. _doctor_codex_mcp_check still recommends the allowlist escape hatch for this state, and test_codex_mcp_unsafe_server_name_warns_with_allowlist_guidance asserts that advice.
+- Risk: A user following doctor's advice still loses the Codex lane with exit 20 (mcp_discovery_failed). The test reads as proof that the escape hatch works when it does not.
+- Fix direction: Build the override key only inside the if disable: branch, so an allowlisted unsafe name emits nothing. If that is deferred, give this doctor branch accurate guidance and correct the test.
+
+### stale-section-11-references-to-the-host-notes
+
+- Origin: review codex-plugin-fix (2026-11-06)
+- Severity: P3
+- Problem: Six references cite Section 11 of docs/claude-code-host-notes.md, which ends at Section 9: the --merge-mcp-mode help text in cli.py, the merge-lane flag table row and merge-lane paragraph in src/multi_agent_review/README.md, tests/integration/README.md, tests/integration/conftest.py (codex_mcp_allow_csv docstring), and tests/integration/test_global_merge.py.
+- Risk: Users and contributors following troubleshooting references reach a section that does not exist.
+- Fix direction: Point all six at Section 9, or at a stable heading such as Codex execution and MCP-override strictness so renumbering cannot break them again.
+
+### codex-model-guard-ignores-project-level-config
+
+- Origin: review codex-plugin-fix (2026-11-06), finding F2, deferred to a separate model-work pass
+- Severity: P2
+- Problem: _latest_codex_model in lane_models.py checks its no-downgrade guard against _configured_codex_model, which reads only the user-level config from codex_config_path. A trusted project-local .codex/config.toml is ignored, and codex_cli_args then passes the catalog model as an explicit --model, overriding the project's choice. The code path is confirmed by reading it; the reproduction was reported by the review lanes and not rerun outside them.
+- Risk: A review can silently run an older model with source=latest and no warning, breaking the guide's promise that a configured model missing from the catalog is preserved.
+- Fix direction: Resolve the effective model for the lane worktree and environment before applying the guard. Add a test for project-local precedence.
+
+### doctor-crashes-on-an-unreadable-review-config
+
+- Origin: review codex-plugin-fix (2026-11-06), finding F4, deferred to a separate model-work pass
+- Severity: P3
+- Problem: load_review_config in config.py wraps only json.JSONDecodeError, so path.read_text can still raise UnicodeDecodeError or OSError. _repo_override in lane_models.py catches only ReviewConfigError and _doctor_lane_models_check in cli.py catches only LaneModelError, so the exception escapes doctor.
+- Risk: An unreadable or invalidly encoded .multi-agent-review/config.json aborts doctor, including the machine-readable output used for onboarding.
+- Fix direction: Normalize read and decode failures to ReviewConfigError in load_review_config so doctor returns a structured failure. Cover invalid UTF-8 and read failures.
+
+### legacy-config-warning-skipped-outside-kickoff
+
+- Origin: review codex-plugin-fix (2026-11-06), finding F7, deferred to a separate model-work pass
+- Severity: P3
+- Problem: _repo_override in lane_models.py calls load_review_config with on_legacy=None so lanes do not repeat the deprecation notice. Kickoff warns through its own earlier load, but standalone launch-lane and doctor have no such load, so they read config/review-config.json silently.
+- Risk: Users keep relying on the legacy config file without the migration notice the configuration contract promises.
+- Fix direction: Emit the deprecation notice once per command, and suppress repeated lane reads only when an earlier load has already warned. Cover the standalone entrypoints.
+
+### guide-says-model-changes-need-a-commit
+
+- Origin: review codex-plugin-fix (2026-11-06), finding F8, deferred to a separate model-work pass
+- Severity: P3
+- Problem: skills/multi-review/references/USER-GUIDE.md says "Lanes read this from the review worktree, so commit the change before it takes effect". The review reported that selection reads the current review-worktree contents and that _propagate_uncommitted_state in workflow.py can carry an uncommitted config into an automatic review worktree. The guide text is confirmed; the propagation behavior was reported by the review lanes and not rerun outside them.
+- Risk: Users can mispredict which model and cost settings a review will use, especially in dirty-scope reviews.
+- Fix direction: Describe the current-worktree behavior and when uncommitted config is materialized into an automatic review worktree, then regenerate USER-GUIDE.html.
+
+### doctor-override-warning-blames-enabled-false-too-broadly
+
+- Origin: review codex-plugin-fix (2026-11-06), residual risk in the integrated report
+- Severity: P3
+- Problem: _doctor_codex_mcp_check in cli.py reports that codex rejects the enabled=false override for any failed override-apply probe, and _CODEX_MCP_OVERRIDE_FIX repeats that wording. A probe can carry only -c features.plugins=false when no declared server remains, so no enabled=false override was involved.
+- Risk: A user with no declared servers is pointed at an override that was never emitted and at a server entry that does not exist.
+- Fix direction: Word the failure from the args actually probed, naming enabled=false only when the probe carried one. Add a test for a failing probe that holds only the plugin override.
+
+### result-file-keeps-paths-from-the-removed-review-worktree
+
+- Origin: review codex-plugin-fix (2026-11-06), observed in the run's review-summarize output
+- Severity: P3
+- Problem: With --review-worktree auto, result.json records report paths under the automatic worktree through _agent_entry in workflow.py. _copy_review_artifacts copies the reports back to the origin tmp/ and the worktree is removed on success, but the recorded paths are not rewritten, so result.json and the review-summarize tree point at files that no longer exist.
+- Risk: The navigable report paths the summary promises are dead after every successful automatic-worktree review, while the real copies sit elsewhere with nothing pointing at them.
+- Fix direction: Rewrite report paths in the copied result.json to the origin copies after copy-back, or have review-summarize resolve them. Add a test for a successful auto-worktree run.
+
+### integration-fixtures-can-run-the-installed-plugin-instead-of-the-checkout
+
+- Origin: review agentdeleg-w1-1106T1816 (2026-11-06)
+- Severity: P3
+- Problem: agent_env() strips MULTI_AGENT_REVIEW_HOME but keeps CLAUDE_PLUGIN_ROOT, and the shim prefers that variable over its own location.
+- Risk: Run from a plugin-hosted session, integration tests can exercise the installed plugin instead of the checkout under test, so a pass or failure may describe different code.
+- Fix direction: Strip CLAUDE_PLUGIN_ROOT in the fixture, or pin MULTI_AGENT_REVIEW_HOME to the repo root. Keep the shim's precedence, which is right for installed use.
+
+### review-standard-path-can-break-the-shared-config-rule
+
+- Origin: evaluation of the cli_path fix (2026-11-06), found by reading SKILL.md, not reproduced
+- Severity: P3
+- Problem: The shared-file rule under Config Schema in SKILL.md says never to write an absolute or ~-prefixed path, and to write a key only for a fact that holds in every clone. Review Standard Discovery breaks both. "Yes + path provided" saves the user's path without checking it, and "the file no longer exists, warn the user and clear the config entry" rewrites the shared file because of what one clone has on disk.
+- Risk: An absolute review_standard_path is bound to one machine, and a clone missing the file (an older branch, an ignored file) clears the setting for everyone once that change is committed. This is the same failure the cli_path fix removed.
+- Fix direction: Follow the cli_path handling: save only a repo-relative path, use any other path for the session only and say why, and on a missing file warn without writing unless the user asks to clear it. Pin the wording with a docs contract test like CliPathDocsContractTests in test_cli.py.
+
+### broken-repo-relative-cli-path-gets-no-reset-offer
+
+- Origin: evaluation of the cli_path fix (2026-11-06), found by reading SKILL.md, not reproduced
+- Severity: P3
+- Problem: In CLI Discovery in SKILL.md, an absolute or out-of-repo cli_path gets an offer to reset it to null, but "Repo-relative but not runnable" only reports the broken override and leaves the value for the user to fix or clear. A plugin-only repo that still holds the ./bin/multi-agent-review value init used to scaffold takes this branch.
+- Risk: Those repos see the same warning every session until someone edits the file by hand, even though null is the right value and the skill could set it with the user's consent.
+- Fix direction: Offer the same reset to null in the not-runnable branch and keep the value if the user declines, since a repo that expects the shim may only be missing a setup step. Cover the wording in CliPathDocsContractTests in test_cli.py.
+
+### global-merge-claude-asked-to-write-report
+
+- Origin: D6 test review d6merged-w1-1127T0327 (Claude lane, finding 6), 2026-11-27
+- Severity: P3
+- Problem: merge.global says "Write your report to $output_report_path AND return it as your final message." Auto-mode Claude lanes have no Write or Edit tool, so the lane must use a shell heredoc, which the classifier may deny outside the project, or give up on the write.
+- Risk: Wasted turns, extra denials that make the lane log's denial count noisy, and "could not write the file" text in the final message, which the report contract forbids. The write is redundant: _extract_claude_result already saves the report from the result event. The default merge provider is Codex, so only an explicit --provider claude is exposed.
+- Fix direction: Drop the write instruction for Claude-provider merges, or make it depend on the provider.
+
+### claude-permission-mode-propagation-untested
+
+- Origin: D6 test review d6merged-w1-1127T0327 (Claude lane, residual risks; Codex lane, test gaps), 2026-11-27
+- Severity: P3
+- Problem: Workflow tests do not check that kickoff hands claude_permission_mode to each run_lane call (preflight, review lanes, merge, global-merge), or that it writes the decisions.log and metadata keys. The global-merge CLI test covers only the default, and _claude_permission_denials has no test for several result events or for lines that mention the key outside a result event.
+- Risk: Because the default is auto, a dropped keyword argument would silently ignore --claude-permission-mode bypass for that lane, and no test would fail.
+- Fix direction: Add workflow tests that record the mode each run_lane call receives in both modes, plus parser tests for repeated result events.
+
+### lane-transcripts-retention-and-location
+
+- Origin: D6 test review d6merged-w1-1127T0327 (Claude lane, residual risks), 2026-11-27
+- Severity: P3
+- Problem: Auto-mode lanes keep their session transcripts, but they are subject to cleanupPeriodDays (30 days by default), they hold the full prompt and whatever the lane read from the reviewed repo, and with --review-worktree auto each wave leaves a Claude Code projects folder named for a deleted path. No absolute transcript path is recorded, and preflight lanes also create transcripts (about 160 KB each).
+- Risk: Later analysis cannot find a lane's transcript reliably, and users may not expect reviewed code to persist in transcripts.
+- Fix direction: Record the expected transcript path in the lane log and result.json, document retention, and consider --no-session-persistence for preflight lanes.
+
+### lane-denials-not-in-kickoff-status
+
+- Origin: 0.5.1 review v051-w1-1127T0451 (both lanes), and the D6 test review's Claude lane finding 1, 2026-11-27
+- Severity: P3
+- Problem: Claude lanes log their session's permission mode and the number of denied actions, but result.json, kickoff status, the integrated report and review-summarize carry neither. A lane whose checks were denied under the user's rules can return a report that looks complete.
+- Risk: A review that could not run tests or read some files reads the same as a full one.
+- Fix direction: Add permission_mode, session_id and permission_denials to each lane's result.json entry, and have review-summarize and the integrated report say when a lane had denials.
+
 ## Resolved
+
+### init-cli-path-consumer-default
+
+- Origin: Phase 7 E2E-1 plugin-path verification 2026-07-05, caveat C1 (tmp/e2e-plugin-report.md)
+- Severity: P3
+- Problem: multi-agent-review init writes cli_path: ./bin/multi-agent-review into the scaffolded config. That path is correct for consumers who copy the bin/ shims, but does not exist in a plugin-only consumer repo; skill CLI discovery validates runnability and falls through to the bundled plugin shim, so reviews work, but the config value is misleading to anyone reading it.
+- Risk: Consumers debugging CLI resolution follow the config to a nonexistent path; confusion, not breakage.
+- Fix direction: Either scaffold cli_path as null with a _comment explaining both consumption modes (bin/ shims vs installed plugin discovery), or have init detect a bin/ shim and only then write the path.
+- Resolution: 2026-09-24. init now scaffolds cli_path: null, and its _comment explains that null means run-time auto-discovery (installed plugin, then PATH, then ./bin/) and that absolute paths do not belong in the checked-in file. Fixed together with the broader rule that config.json stays machine-independent: SKILL.md CLI Discovery no longer persists a discovered path into cli_path, honors only a repo-relative override, and reports an absolute or out-of-repo value as machine-specific drift with an offer to reset it to null. CliPathDocsContractTests (test_cli.py) pins the skill and guide text.

@@ -1,7 +1,7 @@
 {
   "name": "multi-agent-review",
   "description": "Dual-lane (claude + codex) multi-agent code review orchestration, bundled with its CLI engine.",
-  "version": "0.3.1",
+  "version": "0.5.3",
   "author": {
     "name": "Simeon Simeonov",
     "url": "https://github.com/ssimeonov"

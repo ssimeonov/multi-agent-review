@@ -22,7 +22,8 @@ from .artifacts import read_exit_code
 from .backlog import EMPTY_BACKLOG_PLACEHOLDER, digest_markdown, parse_backlog
 from .classification import classify_failure_reason, mutation_guard_state, status_for_reason
 from .config import ReviewConfigError, _default_legacy_warning, find_review_config, load_review_config
-from .runner import LaneSpec, run_lane
+from .lane_models import LaneModel, format_models_section, read_lane_model
+from .runner import DEFAULT_CLAUDE_PERMISSION_MODE, LaneSpec, run_lane
 from .templates import (
     DEFAULT_TEMPLATE_PROFILE,
     TemplateCatalog,
@@ -218,7 +219,38 @@ def _write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _agent_entry(agent_id: str, *, status: str, report: Path | None, reason: str | None = None) -> dict:
+def _job_lane_model(job_dir: Path | None, lane: str) -> LaneModel | None:
+    """Return what *lane* ran on, from its artifacts in *job_dir*."""
+    if job_dir is None:
+        return None
+    return read_lane_model(job_dir / f"{lane}.log", job_dir / f"{lane}.stream.jsonl")
+
+
+def _append_review_models_section(report: Path, job_dir: Path, lanes: list[str]) -> None:
+    """Record at the end of *report* which models produced it.
+
+    The workflow writes this rather than the merge prompt asking for it, so the
+    record comes from lane artifacts and not from an agent's account of itself.
+    A review that succeeded stays successful if this cannot be written.
+    """
+    models = {lane: lane_model for lane in lanes if (lane_model := _job_lane_model(job_dir, lane))}
+    if not models:
+        return
+    try:
+        with report.open("a", encoding="utf-8") as handle:
+            handle.write("\n" + format_models_section(models))
+    except OSError as exc:
+        print(f"[kickoff] could not record review models in {report}: {exc}", file=sys.stderr)
+
+
+def _agent_entry(
+    agent_id: str,
+    *,
+    status: str,
+    report: Path | None,
+    reason: str | None = None,
+    lane_model: LaneModel | None = None,
+) -> dict:
     report_str = None
     if report:
         try:
@@ -226,12 +258,19 @@ def _agent_entry(agent_id: str, *, status: str, report: Path | None, reason: str
                 report_str = str(report)
         except OSError:
             pass
-    return {
+    entry = {
         "id": agent_id,
         "status": status,
         "report": report_str,
         "reason": reason,
     }
+    if lane_model is not None:
+        entry["model"] = lane_model.model
+        entry["effort"] = lane_model.effort
+        entry["model_source"] = lane_model.source
+        if lane_model.note:
+            entry["model_note"] = lane_model.note
+    return entry
 
 
 def _build_result_dict(
@@ -272,6 +311,7 @@ def _build_result_dict(
             status=_agent_status(codex_ok, skip_codex, codex_reason),
             report=codex_report,
             reason=codex_reason if not codex_ok and not skip_codex else None,
+            lane_model=_job_lane_model(job_dir, "codex"),
         )
     if claude_report is not None:
         agents["claude"] = _agent_entry(
@@ -279,6 +319,7 @@ def _build_result_dict(
             status=_agent_status(claude_ok, False, claude_reason),
             report=claude_report,
             reason=claude_reason if not claude_ok else None,
+            lane_model=_job_lane_model(job_dir, "claude"),
         )
 
     # merge_ok has exactly one meaning: "the merge lane actually ran to a
@@ -295,6 +336,7 @@ def _build_result_dict(
         status=merge_status,
         report=integrated_report,
         reason=merge_reason if not merge_ok and merge_status != "skipped" else None,
+        lane_model=_job_lane_model(job_dir, "merge"),
     )
 
     result: dict = {
@@ -523,6 +565,7 @@ class KickoffConfig:
     codex_sandbox: str
     claude_bin: str
     merge_max_attempts: int = 2
+    claude_permission_mode: str = DEFAULT_CLAUDE_PERMISSION_MODE
     no_growth_timeout_sec: int | None = None
     template_config_path: Path | None = None
     template_profile: str = DEFAULT_TEMPLATE_PROFILE
@@ -1780,6 +1823,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
             "codex_bin": config.codex_bin,
             "codex_sandbox": config.codex_sandbox,
             "claude_bin": config.claude_bin,
+            "claude_permission_mode": config.claude_permission_mode,
             "attempts_tsv": str(attempts_tsv),
             "decisions_log": str(decisions_log),
             "reports": {
@@ -1801,6 +1845,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
                 f"[decision] merge_mcp_allow_requested={config.merge_mcp_allow!r}",
                 f"[decision] lane_timeout_sec={config.lane_timeout_sec}",
                 f"[decision] claude_stream_max_bytes={config.claude_stream_max_bytes}",
+                f"[decision] claude_permission_mode={config.claude_permission_mode}",
                 f"[decision] template_config={template_config_path}",
                 f"[decision] template_profile={config.template_profile}",
                 f"[decision] review_template_name={selected_review_template}",
@@ -1861,6 +1906,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
                 codex_bin=config.codex_bin,
                 codex_sandbox=config.codex_sandbox,
                 claude_bin=config.claude_bin,
+                claude_permission_mode=config.claude_permission_mode,
                 mcp_mode=config.mcp_mode,
                 mcp_allow=config.mcp_allow,
                 claude_mcp_config=claude_empty_mcp_config,
@@ -1887,6 +1933,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
                         codex_bin=config.codex_bin,
                         codex_sandbox=config.codex_sandbox,
                         claude_bin=config.claude_bin,
+                        claude_permission_mode=config.claude_permission_mode,
                         mcp_mode="disable-all",
                         mcp_allow=config.mcp_allow,
                         claude_mcp_config=claude_empty_mcp_config,
@@ -1939,6 +1986,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
                 codex_bin=config.codex_bin,
                 codex_sandbox=config.codex_sandbox,
                 claude_bin=config.claude_bin,
+                claude_permission_mode=config.claude_permission_mode,
                 mcp_mode="disable-all",
                 mcp_allow="",
                 claude_mcp_config=claude_empty_mcp_config,
@@ -1977,6 +2025,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
                         codex_bin=config.codex_bin,
                         codex_sandbox=config.codex_sandbox,
                         claude_bin=config.claude_bin,
+                        claude_permission_mode=config.claude_permission_mode,
                         mcp_mode=config.mcp_mode,
                         mcp_allow=config.mcp_allow,
                         claude_mcp_config=claude_empty_mcp_config,
@@ -1990,6 +2039,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
                         codex_bin=config.codex_bin,
                         codex_sandbox=config.codex_sandbox,
                         claude_bin=config.claude_bin,
+                        claude_permission_mode=config.claude_permission_mode,
                         mcp_mode="disable-all",
                         mcp_allow="",
                         claude_mcp_config=claude_empty_mcp_config,
@@ -2127,6 +2177,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
                     codex_bin=config.codex_bin,
                     codex_sandbox=config.codex_sandbox,
                     claude_bin=config.claude_bin,
+                    claude_permission_mode=config.claude_permission_mode,
                     mcp_mode=lane_mcp_mode[lane],
                     mcp_allow=lane_mcp_allow[lane],
                     claude_mcp_config=claude_empty_mcp_config,
@@ -2235,6 +2286,7 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
                 codex_bin=config.codex_bin,
                 codex_sandbox=config.codex_sandbox,
                 claude_bin=config.claude_bin,
+                claude_permission_mode=config.claude_permission_mode,
                 mcp_mode=merge_mcp_mode,
                 mcp_allow=merge_mcp_allow,
                 claude_mcp_config=claude_empty_mcp_config,
@@ -2314,6 +2366,12 @@ def _run_kickoff_inner(config: KickoffConfig) -> int:
         print(f"[kickoff] single-lane result ({sole_lane} only); skipping merge")
         print("[kickoff] status=success")
 
+    # Only lanes whose output reached the integrated report belong in its record.
+    contributing_lanes = [lane for lane, ok in (("claude", claude_ok), ("codex", codex_ok)) if ok]
+    if codex_ok and claude_ok:
+        contributing_lanes.append("merge")
+    _append_review_models_section(integrated_report, job_dir, contributing_lanes)
+
     print(f"[kickoff] codex_report={codex_report}")
     print(f"[kickoff] claude_report={claude_report}")
     print(f"[kickoff] integrated_report={integrated_report}")
@@ -2363,6 +2421,7 @@ def run_global_merge(
     mcp_allow: str = "",
     output_root: Path | None = None,
     backlog_path: Path | None = None,
+    claude_permission_mode: str = DEFAULT_CLAUDE_PERMISSION_MODE,
 ) -> int:
     """Integrate several per-kickoff reports into one canonical findings document.
 
@@ -2463,8 +2522,10 @@ def run_global_merge(
         timeout_sec=timeout_sec,
         claude_stream_max_bytes=claude_stream_max_bytes,
         no_growth_timeout_sec=no_growth_timeout_sec,
+        claude_permission_mode=claude_permission_mode,
     )
     if lane_exit == 0:
+        _append_review_models_section(output_report_path, job_dir, ["global-merge"])
         return 0
     print(
         f"global-merge failed (lane_exit={lane_exit}); inspect {exit_file} and {log_file}",
@@ -2620,6 +2681,7 @@ def recommendation_for_reason(reason: str) -> str:
         "lane_config_error": "Lane configuration failed before execution. Inspect launch arguments and generated artifact paths.",
         "cli_missing_or_bad_path": "Verify 'codex'/'claude' binary path and executable permissions.",
         "lane_launch_os_error": "Lane launch hit an OS-level error (not missing CLI). Check permissions, cwd, and artifact paths.",
+        "permission_mode_unavailable": "Auto mode was requested but the Claude session ran in another mode. Rerun with '--claude-permission-mode bypass', or make auto mode available for this plan, model or policy.",
         "lane_runtime_error": "Lane hit an unexpected runtime error. Inspect lane log tail and rerun.",
         "no_result_event": "Claude stream did not emit result. Inspect stream tail and rerun with bounded scope.",
         "result_extraction_failed": "Result event exists but extraction failed. Inspect stream JSON validity.",

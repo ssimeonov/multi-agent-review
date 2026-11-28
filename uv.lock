@@ -110,7 +110,7 @@ wheels = [
 
 [[package]]
 name = "multi-agent-review"
-version = "0.3.1"
+version = "0.5.3"
 source = { editable = "." }
 dependencies = [
     { name = "pyyaml" },

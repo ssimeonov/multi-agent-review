@@ -23,10 +23,13 @@ from .backlog import (
     parse_items_json,
 )
 from .config import CONFIG_DIR_NAME, CONFIG_VERSION, ReviewConfigError
+from .lane_models import LaneModelError, codex_config_path, describe_lane_model, select_lane_model
 from .runner import (
+    CLAUDE_PERMISSION_MODES,
+    DEFAULT_CLAUDE_PERMISSION_MODE,
     LaneMcpDiscoveryError,
     LaneSpec,
-    _codex_override_key,
+    _build_codex_mcp_overrides,
     _discover_codex_mcp_servers,
     run_lane,
 )
@@ -129,6 +132,19 @@ def _build_parser() -> argparse.ArgumentParser:
         default="workspace-write",
     )
     kickoff.add_argument("--claude-bin", default="claude")
+    kickoff.add_argument(
+        "--claude-permission-mode",
+        choices=CLAUDE_PERMISSION_MODES,
+        default=DEFAULT_CLAUDE_PERMISSION_MODE,
+        help=(
+            "How Claude lanes may act. auto (default): Claude Code auto mode reviews "
+            "each action, nothing waits on a prompt, lanes get read and shell tools "
+            "only, only your user settings load (none from the reviewed tree), and each "
+            "lane's transcript is kept. bypass: the earlier launch with no permission "
+            "checks and no transcript; it loads the reviewed tree's project settings, "
+            "so their hooks run. For comparison or as a fallback on trusted code."
+        ),
+    )
     kickoff.add_argument("--merge-max-attempts", type=_positive_int, default=2)
     kickoff.add_argument("--template-config")
     kickoff.add_argument("--template-profile", default=DEFAULT_TEMPLATE_PROFILE)
@@ -247,6 +263,19 @@ def _build_parser() -> argparse.ArgumentParser:
         default="workspace-write",
     )
     global_merge.add_argument("--claude-bin", default="claude")
+    global_merge.add_argument(
+        "--claude-permission-mode",
+        choices=CLAUDE_PERMISSION_MODES,
+        default=DEFAULT_CLAUDE_PERMISSION_MODE,
+        help=(
+            "How Claude lanes may act. auto (default): Claude Code auto mode reviews "
+            "each action, nothing waits on a prompt, lanes get read and shell tools "
+            "only, only your user settings load (none from the reviewed tree), and each "
+            "lane's transcript is kept. bypass: the earlier launch with no permission "
+            "checks and no transcript; it loads the reviewed tree's project settings, "
+            "so their hooks run. For comparison or as a fallback on trusted code."
+        ),
+    )
     # global-merge is a single-lane command with no preflight/fallback
     # machinery, so "auto" (which only means something to the two-lane kickoff
     # path) is intentionally omitted -- offering it would be a trap.
@@ -361,6 +390,19 @@ def _build_parser() -> argparse.ArgumentParser:
         default="read-only",
     )
     lane.add_argument("--claude-bin", default="claude")
+    lane.add_argument(
+        "--claude-permission-mode",
+        choices=CLAUDE_PERMISSION_MODES,
+        default=DEFAULT_CLAUDE_PERMISSION_MODE,
+        help=(
+            "How Claude lanes may act. auto (default): Claude Code auto mode reviews "
+            "each action, nothing waits on a prompt, lanes get read and shell tools "
+            "only, only your user settings load (none from the reviewed tree), and each "
+            "lane's transcript is kept. bypass: the earlier launch with no permission "
+            "checks and no transcript; it loads the reviewed tree's project settings, "
+            "so their hooks run. For comparison or as a fallback on trusted code."
+        ),
+    )
     lane.add_argument("--mcp-mode", choices=("disable-all", "allowlist", "auto"), default="disable-all")
     lane.add_argument("--mcp-allow", default="")
     lane.add_argument("--claude-mcp-config")
@@ -474,6 +516,7 @@ def _run_launch_lane(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout_sec,
         claude_stream_max_bytes=args.claude_stream_max_bytes,
         no_growth_timeout_sec=args.no_growth_timeout_sec,
+        claude_permission_mode=args.claude_permission_mode,
     )
     if lane_exit == 0:
         return 0
@@ -784,6 +827,7 @@ def _run_global_merge(args: argparse.Namespace) -> int:
             mcp_allow=args.mcp_allow,
             output_root=output_root,
             backlog_path=backlog_path,
+            claude_permission_mode=args.claude_permission_mode,
         )
     except TemplateConfigError as exc:
         # Must precede the RuntimeError handler: TemplateConfigError IS a
@@ -824,12 +868,17 @@ _INIT_CONFIG_COMMENT = [
     "multi-agent-review per-repo configuration.",
     "Keys beginning with '_' are ignored by the loader.",
     "config_version distinguishes this schema from versionless legacy files.",
-    "cli_path: how the skill invokes the CLI shim in this repo.",
+    "cli_path: null (the default) means the skill auto-discovers the CLI on every "
+    "run (installed plugin, then PATH, then ./bin/). Set it only to a "
+    "repo-relative override such as ./bin/multi-agent-review; absolute paths are "
+    "machine-specific and do not belong in this checked-in file.",
     "worktree_root: directory under which both the engine's isolated review "
     "worktrees and the skill's fix worktrees are created.",
     "review_standard_path: optional path to a repo review-standard document.",
     "default_lens: optional lens name selected when the caller names none.",
     "backlog: optional {kind, path} wiring for durable-backlog integration.",
+    "models: optional per-provider {model, effort} overrides; omit it to track "
+    "the latest models automatically.",
 ]
 
 _INIT_EXAMPLE_CRITERIA = """---
@@ -877,7 +926,7 @@ def _run_init(args: argparse.Namespace) -> int:
     config_payload = {
         "_comment": _INIT_CONFIG_COMMENT,
         "config_version": CONFIG_VERSION,
-        "cli_path": "./bin/multi-agent-review",
+        "cli_path": None,
         "worktree_root": ".review-worktrees",
         "review_standard_path": None,
         "default_lens": None,
@@ -913,6 +962,47 @@ def _doctor_tool_check(name: str, *, fix: str) -> dict:
     return {"name": name, "status": "fail", "detail": "not found on PATH", "fix": fix}
 
 
+# Claude lanes default to auto mode with --permission-prompts none. 2.1.323 is the
+# first release where an unavailable auto mode starts the session in Manual mode
+# (earlier ones could start in a mode that allows more), after the --tools fix
+# (2.1.295) and the -p exit-code fix (2.1.319).
+CLAUDE_MIN_VERSION = (2, 1, 323)
+_DOCTOR_CLAUDE_VERSION_TIMEOUT_SEC = 10
+
+
+def _doctor_claude_version_check() -> dict | None:
+    """Check that the Claude Code CLI is new enough for auto-mode lanes; None when it is missing."""
+    path = shutil.which("claude")
+    if not path:
+        return None
+    name = "claude-version"
+    floor = ".".join(str(part) for part in CLAUDE_MIN_VERSION)
+    fix = f"update Claude Code to {floor} or later ('claude update'), or run reviews with --claude-permission-mode bypass"
+    try:
+        proc = subprocess.run(
+            [path, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_DOCTOR_CLAUDE_VERSION_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"name": name, "status": "warn", "detail": f"could not run 'claude --version': {exc}", "fix": fix}
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout or "")
+    if not match:
+        return {"name": name, "status": "warn", "detail": "could not read a version from 'claude --version'", "fix": fix}
+    version = tuple(int(part) for part in match.groups())
+    shown = ".".join(match.groups())
+    if version < CLAUDE_MIN_VERSION:
+        return {
+            "name": name,
+            "status": "fail",
+            "detail": f"Claude Code {shown} is older than {floor}, which auto-mode Claude lanes need",
+            "fix": fix,
+        }
+    return {"name": name, "status": "ok", "detail": f"Claude Code {shown}", "fix": None}
+
+
 _DOCTOR_CODEX_MCP_TIMEOUT_SEC = 10
 
 # Load failures have no CLI escape hatch: allowlist mode re-raises the same
@@ -920,21 +1010,24 @@ _DOCTOR_CODEX_MCP_TIMEOUT_SEC = 10
 # rescue a config codex cannot read. Repair is the only remedy.
 _CODEX_MCP_LOAD_FIX = (
     "codex cannot load its MCP config; a kickoff's codex lane will degrade to "
-    "claude-only (mcp_failure). Repair ~/.codex/config.toml -- no --mcp-mode "
+    "claude-only (mcp_failure). Repair your Codex config.toml -- no --mcp-mode "
     "setting can bypass a config codex cannot load (see "
     "docs/claude-code-host-notes.md)."
 )
 
 # Override-apply failures DO have an escape hatch: an allowlist naming every
-# configured server makes kickoff emit zero enabled=false overrides, so the
-# strict override-time config validation never runs.
+# server `codex mcp list` reports makes kickoff emit zero enabled=false
+# overrides, so the strict override-time config validation never runs. Plugin
+# servers must be named too: allowlist mode keeps plugins on, so an off-list one
+# gets an override, and config.toml has no entry to back it.
 _CODEX_MCP_OVERRIDE_FIX = (
     "a default (disable-all) kickoff emits -c mcp_servers.<name>.enabled=false "
     "overrides, which this codex config rejects, so the codex lane will degrade "
     "to claude-only (mcp_failure). Repair the offending server entry, or run "
-    "kickoff with --mcp-mode allowlist --mcp-allow <every configured server> "
-    "(plus --merge-mcp-mode allowlist --merge-mcp-allow <same>) so no overrides "
-    "are emitted (see docs/claude-code-host-notes.md)."
+    "kickoff with --mcp-mode allowlist --mcp-allow <every server codex mcp list "
+    "reports, plugin servers included> (plus --merge-mcp-mode allowlist "
+    "--merge-mcp-allow <same>) so no overrides are emitted (see "
+    "docs/claude-code-host-notes.md)."
 )
 
 
@@ -957,8 +1050,10 @@ def _doctor_codex_mcp_check() -> dict:
        fails. Only repairing the config helps (allowlist mode re-runs the same
        failing discovery).
     2. Override-apply failure: the config loads, but codex rejects the
-       ``-c mcp_servers.<name>.enabled=false`` overrides a default
-       (disable-all) kickoff emits -- codex validates config more strictly at
+       overrides a default (disable-all) kickoff emits. The probe takes them
+       from ``_build_codex_mcp_overrides``, so it runs what a lane runs: the
+       plugin system off, plus ``-c mcp_servers.<name>.enabled=false`` for each
+       server still listed. Codex validates config more strictly at
        override-apply time (see docs/claude-code-host-notes.md). The allowlist
        escape hatch works here because a full allowlist emits no overrides.
 
@@ -969,7 +1064,7 @@ def _doctor_codex_mcp_check() -> dict:
     config file stays a hard fail deliberately -- it means even the static
     baseline cannot be established.
     """
-    config_path = Path(os.path.expanduser("~/.codex/config.toml"))
+    config_path = codex_config_path()
     name = "codex-mcp-config"
     if not config_path.is_file():
         return {
@@ -1045,26 +1140,31 @@ def _doctor_codex_mcp_check() -> dict:
             "fix": f"add an [mcp_servers.*] entry to {config_path}",
         }
 
-    # Override-apply probe: list again under the exact enabled=false override
-    # shape a default (disable-all) kickoff emits for every configured server.
-    # Codex validates config more strictly at override-apply time, so a config
-    # that lists fine can still refuse to start under these overrides.
-    probe_cmd = ["codex"]
+    # Override-apply probe: list again under the exact overrides a default
+    # (disable-all) kickoff emits. Codex validates config more strictly at
+    # override-apply time, so a config that lists fine can still refuse to
+    # start under these overrides.
     try:
-        for server in servers_live:
-            probe_cmd += ["-c", f"mcp_servers.{_codex_override_key(server)}.enabled=false"]
-    except LaneMcpDiscoveryError as exc:
-        # A server name kickoff itself could not build an override for -- the
-        # lane would fail the same way, so report it rather than skip.
+        overrides = _build_codex_mcp_overrides(
+            "codex",
+            Path.cwd(),
+            "disable-all",
+            "",
+            timeout_sec=_DOCTOR_CODEX_MCP_TIMEOUT_SEC,
+        )
+    except (LaneMcpDiscoveryError, OSError) as exc:
+        # Overrides kickoff itself could not build -- an unsafe server name, or
+        # discovery failing under lane config with no fallback. The lane would
+        # fail the same way, so report it rather than skip.
         return {
             "name": name,
             "status": "warn",
-            "detail": f"codex MCP server name is not override-safe ({exc})",
+            "detail": f"could not build the overrides a default kickoff uses ({exc})",
             "fix": _CODEX_MCP_OVERRIDE_FIX,
         }
     try:
         probe = subprocess.run(
-            probe_cmd + ["mcp", "list", "--json"],
+            ["codex", *overrides, "mcp", "list", "--json"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1141,6 +1241,23 @@ def _doctor_claudecode_check() -> dict:
     return {"name": name, "status": "ok", "detail": "not running inside a Claude Code session", "fix": None}
 
 
+def _doctor_lane_models_check() -> dict:
+    """Report the model and effort each provider's lanes would launch with here."""
+    name = "lane-models"
+    try:
+        choices = {provider: select_lane_model(provider, worktree=Path.cwd()) for provider in ("claude", "codex")}
+    except LaneModelError as exc:
+        return {
+            "name": name,
+            "status": "fail",
+            "detail": str(exc),
+            "fix": f"correct {CONFIG_DIR_NAME}/config.json",
+        }
+    detail = "; ".join(f"{provider}: {describe_lane_model(choice)}" for provider, choice in choices.items())
+    has_fallback = any(choice.note for choice in choices.values())
+    return {"name": name, "status": "warn" if has_fallback else "ok", "detail": detail, "fix": None}
+
+
 def _doctor_checks() -> list[dict]:
     """Run every preflight check and return their structured results."""
     return [
@@ -1148,11 +1265,13 @@ def _doctor_checks() -> list[dict]:
             "claude",
             fix="install the Claude Code CLI and ensure 'claude' is on PATH",
         ),
+        *([check] if (check := _doctor_claude_version_check()) else []),
         _doctor_tool_check(
             "codex",
             fix="install the Codex CLI and ensure 'codex' is on PATH",
         ),
         _doctor_codex_mcp_check(),
+        _doctor_lane_models_check(),
         _doctor_tool_check(
             "uv",
             fix="install uv (https://docs.astral.sh/uv/) and ensure 'uv' is on PATH",
@@ -1312,6 +1431,7 @@ def main(argv: list[str] | None = None) -> int:
             codex_bin=args.codex_bin,
             codex_sandbox=args.codex_sandbox,
             claude_bin=args.claude_bin,
+            claude_permission_mode=args.claude_permission_mode,
             merge_max_attempts=args.merge_max_attempts,
             template_config_path=template_config,
             template_profile=args.template_profile,

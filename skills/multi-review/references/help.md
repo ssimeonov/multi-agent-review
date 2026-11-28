@@ -112,9 +112,21 @@ Offer to set one ("tell me the path and I will wire `kind: file`").
 ### `help config` / repo state questions
 
 Report what wiring the repo has: presence of `.multi-agent-review/config.json`,
-its `config_version`, resolved `cli_path`, `default_lens`, `backlog`, and whether
-a legacy `config/review-config.json` is still in place. Use the repo-state
-branches below.
+its `config_version`, `cli_path`, `default_lens`, `backlog`, any `models`
+override, and whether a legacy `config/review-config.json` is still in place. Use
+the repo-state branches below.
+
+Keep the configured `cli_path` and the discovered CLI apart; never present one as
+the other:
+
+- **Configured** -- the value in the file. `null` means auto-discovery (the
+  normal case). A repo-relative value is an explicit override, valid in every
+  clone. An absolute, `~`-prefixed, or out-of-repo value is machine-specific
+  drift: say so, explain that the file is checked in and shared, and offer to
+  reset it to `null` (SKILL.md "CLI Discovery").
+- **Discovered** -- the CLI this session actually resolved, and which discovery
+  step found it (configured override, plugin shim, `PATH`, or repo `./bin/`).
+  This is session state. Report it; never write it to the config.
 
 ## Repo-aware branches (apply in any topic)
 
@@ -126,7 +138,7 @@ Explain the per-repo layout, then offer to scaffold it:
 .multi-agent-review/
   config.json            # wiring: cli_path, worktree_root,
                          #         review_standard_path, default_lens, backlog,
-                         #         config_version
+                         #         models, config_version
   criteria/*.md          # additive repo-specific review judgment (appended to
                          #         lane prompts; frontmatter can scope by lens/template)
   prompt-templates.yaml  # optional replace-by-name overlay of packaged templates/lenses
@@ -143,8 +155,9 @@ The skill expects `config_version: 2`.
 
 - Legacy `config/review-config.json` only: explain that config moved to
   `.multi-agent-review/config.json`, and offer to migrate -- copy the legacy
-  values into the new path and set `config_version: 2`. The engine still reads
-  the legacy path but prints a deprecation notice each run; migrating silences it.
+  values into the new path and set `config_version: 2`, carrying `cli_path` over
+  only when it is repo-relative (otherwise `null`). The engine still reads the
+  legacy path but prints a deprecation notice each run; migrating silences it.
 - `config_version` missing or `< 2`: explain what the current schema adds and
   offer to bring the file up to `2`.
 - `config_version > 2`: the config came from a newer plugin than this skill. Tell

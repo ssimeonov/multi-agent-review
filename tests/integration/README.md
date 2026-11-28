@@ -28,9 +28,10 @@ Requirements:
 
 ## Cost and duration expectations
 
-Claude lanes are pinned to a cheap model (haiku via `ANTHROPIC_MODEL`);
-codex lanes use the codex CLI's configured default. Rough per-test figures
-when both CLIs are available:
+Fixture repos opt out of the automatic model selection through their
+`models` config, so Claude lanes are pinned to a cheap model (haiku via
+`ANTHROPIC_MODEL`) and codex lanes use the codex CLI's configured default.
+Rough per-test figures when both CLIs are available:
 
 | Test | Agent runs | Typical wall clock |
 |------|------------|--------------------|
@@ -42,16 +43,14 @@ full green pass. The kickoff test dominates.
 
 ## Design notes
 
-- Every wave/agent/collab id embeds a timestamp plus a random suffix, so
-  reruns never collide.
+- Every generated id embeds a timestamp plus a random suffix, so reruns
+  never collide.
 - All artifacts (scratch git repos, job dirs, reports) live under this
   repo's gitignored `tmp/integration-tests/`. Artifacts are intentionally
   left behind for post-run debugging; delete the directory freely.
 - The environment passed to agent CLIs is sanitized in
-  `conftest.agent_env()`: host vars like `CLAUDECODE`,
-  `AGENT_DELEGATION_CONFIG`, and `COLLAB_SESSION_ID` are stripped so
-  fixture-repo resolution and nested CLI launches behave the same on every
-  host.
+  `conftest.agent_env()`: host vars like `CLAUDECODE` are stripped so nested
+  CLI launches behave the same on every host.
 - On machines whose codex config contains override-incompatible MCP entries
   (failure mode A in `docs/claude-code-host-notes.md` Section 11), the
   launch-lane and kickoff tests discover the configured server list via

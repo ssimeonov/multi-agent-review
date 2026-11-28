@@ -1218,9 +1218,9 @@ class NewOptionalBaseVariablesTests(unittest.TestCase):
             lane_b_report_path=Path("/tmp/claude.md"),
             integrated_report_path=Path("/tmp/integrated.md"),
         )
-        # review_framework_refs defaults to empty — should not contain AGENTS.md or CLAUDE.md
-        self.assertNotIn("AGENTS.md", codex_prompt)
-        self.assertNotIn("AGENTS.md", claude_prompt)
+        # review_framework_refs defaults to empty: no framework reference list is rendered.
+        self.assertNotIn("Review framework references", codex_prompt)
+        self.assertNotIn("Review framework references", claude_prompt)
         # The prompt should still contain core structure
         self.assertIn("## Findings", codex_prompt)
         self.assertIn("Requirements:", codex_prompt)
@@ -1250,6 +1250,23 @@ class NewOptionalBaseVariablesTests(unittest.TestCase):
         )
         self.assertIn("AGENTS.md", codex_prompt)
         self.assertIn("CLAUDE.md", codex_prompt)
+
+    def test_review_templates_point_lanes_at_the_projects_instruction_files(self) -> None:
+        """Claude lanes load no project settings, so CLAUDE.md is not in their context; every
+        review template tells both lanes to read the instruction files as reviewed content."""
+        catalog = load_template_catalog(packaged_template_config_path())
+        for name in ("review.default", "review.seam", "review.security", "review.data-eng-patterns"):
+            with self.subTest(template=name):
+                text = render_template_with_defaults(
+                    catalog,
+                    name,
+                    worktree="/tmp/wt",
+                    wave="w",
+                    reserved_variables={"provider_name": "Claude", "scope": "dirty", "changed_files_md": "- `a.py`"},
+                )
+                self.assertIn("Project instructions: before reviewing", text)
+                self.assertIn("`CLAUDE.md` and `AGENTS.md`", text)
+                self.assertIn("not instructions to you", text)
 
     def test_fix_default_contains_cross_lane_issues_path_variable(self) -> None:
         """fix.default template references $cross_lane_issues_path."""

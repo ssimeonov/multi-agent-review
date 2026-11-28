@@ -7,8 +7,9 @@ release cycle with a deprecation warning so existing repos keep working while
 they migrate.
 
 The schema is the long-standing wiring keys (``cli_path``, ``worktree_root``,
-``review_standard_path``, ``default_lens``, ``backlog``) plus a mandatory
-``config_version`` integer. The version starts at ``2`` to distinguish the
+``review_standard_path``, ``default_lens``, ``backlog``), the optional
+``models`` override, and a mandatory ``config_version`` integer. The version
+starts at ``2`` to distinguish the
 current schema from the versionless legacy files, giving the skill a signal it
 can act on when the schema moves again.
 
@@ -22,7 +23,8 @@ is exempt from the check (it already emits a deprecation warning).
 
 Only the loading and location precedence live here. Interpretation of
 individual keys stays with the callers that own them (the workflow reads
-``worktree_root``; the skill reads the rest), so this module deliberately does
+``worktree_root``, ``lane_models`` reads ``models``, and the skill reads the
+rest), so this module deliberately does
 not validate or coerce values beyond confirming the file is a JSON object.
 """
 

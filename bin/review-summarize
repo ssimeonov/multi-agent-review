@@ -5,42 +5,55 @@
 #   1. MULTI_AGENT_REVIEW_HOME set -> dev override. Run the CLI from that
 #      checkout so an editor-open source tree is always what executes.
 #   2. CLAUDE_PLUGIN_ROOT set -> the shim is running from an installed plugin.
-#      Run the CLI from the plugin's bundled source. uv's environment (venv +
-#      cache) is ALWAYS redirected outside CLAUDE_PLUGIN_ROOT, which Claude Code
-#      wipes and rebuilds on every update (and may be read-only in cache
-#      installs). It is directed under CLAUDE_PLUGIN_DATA when Claude Code
-#      provides it, otherwise under a stable per-plugin dir in the XDG data home.
-#      uv is run with --frozen here: the plugin ships a committed uv.lock and
-#      the root is replaceable/read-only, so uv must not re-resolve or rewrite
-#      lock state. Development checkouts (modes 1 and 3) stay flexibly relockable.
-#   3. Neither set -> self-locating checkout mode. Resolve the repo root from
-#      this script's own location and run the CLI from there (running from a
-#      clone).
+#   3. Neither set -> self-locate from this script's own path. A tree with .git
+#      is a checkout and runs from source. Any other tree is an installed
+#      plugin, because a skill's shell commands do not receive CLAUDE_PLUGIN_ROOT.
+#
+# An installed plugin's root is replaced on every update and may be read-only,
+# so its uv state ALWAYS lives outside it: under CLAUDE_PLUGIN_DATA when Claude
+# Code provides it, otherwise under a stable per-plugin dir in the XDG data home.
+# uv is run with --frozen there: the plugin ships a committed uv.lock and the
+# root is replaceable, so uv must not re-resolve or rewrite lock state.
+# Development checkouts (modes 1 and 3) stay flexibly relockable.
+#
+# The environment is built once per plugin root and then run directly, not
+# through uv: uv writes its lock and cache on every run, which a sandboxed
+# session cannot do. Building needs those writes, so the first run after an
+# install or update has to happen outside any sandbox.
 set -euo pipefail
 
 ENTRYPOINT="review-summarize"
-# Extra `uv run` flag, set only in plugin mode (see resolution order above).
-UV_LOCK_FLAG=""
 
 if [ -n "${MULTI_AGENT_REVIEW_HOME:-}" ]; then
-  PROJECT_DIR="$MULTI_AGENT_REVIEW_HOME"
-elif [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
-  PROJECT_DIR="$CLAUDE_PLUGIN_ROOT"
-  # uv state must NEVER land under CLAUDE_PLUGIN_ROOT (replace-on-update, maybe
-  # read-only). Use CLAUDE_PLUGIN_DATA when provided, else a stable per-plugin
-  # dir under the XDG data home. Set both uv env vars unconditionally so the
-  # unset-CLAUDE_PLUGIN_DATA case cannot silently fall back to uv's defaults.
-  PLUGIN_DATA_DIR="${CLAUDE_PLUGIN_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/multi-agent-review}"
-  export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$PLUGIN_DATA_DIR/venv}"
-  export UV_CACHE_DIR="${UV_CACHE_DIR:-$PLUGIN_DATA_DIR/uv-cache}"
-  # Fail loudly under `set -e` if the data dir cannot be created: a missing dir
-  # would send uv state back into the plugin root, the exact leak we prevent.
-  mkdir -p "$PLUGIN_DATA_DIR"
-  # Pin resolution against the shipped uv.lock; never relock from the plugin root.
-  UV_LOCK_FLAG="--frozen"
-else
-  SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
-  PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+  exec uv run --project "$MULTI_AGENT_REVIEW_HOME" "$ENTRYPOINT" "$@"
 fi
 
-exec uv run ${UV_LOCK_FLAG:+$UV_LOCK_FLAG} --project "$PROJECT_DIR" "$ENTRYPOINT" "$@"
+PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-}"
+if [ -z "$PLUGIN_ROOT" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+  SELF_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+  # -e, not -d: .git is a file in a linked worktree.
+  if [ -e "$SELF_ROOT/.git" ]; then
+    exec uv run --project "$SELF_ROOT" "$ENTRYPOINT" "$@"
+  fi
+  PLUGIN_ROOT="$SELF_ROOT"
+fi
+
+PLUGIN_DATA_DIR="${CLAUDE_PLUGIN_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/multi-agent-review}"
+export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$PLUGIN_DATA_DIR/venv}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$PLUGIN_DATA_DIR/uv-cache}"
+CLI="$UV_PROJECT_ENVIRONMENT/bin/$ENTRYPOINT"
+# Written only after a build succeeds, so an interrupted build is never trusted.
+BUILT_FROM="$UV_PROJECT_ENVIRONMENT/.built-from"
+
+if [ ! -x "$CLI" ] || [ "$(cat "$BUILT_FROM" 2>/dev/null)" != "$PLUGIN_ROOT" ]; then
+  if ! mkdir -p "$PLUGIN_DATA_DIR" || ! uv sync --frozen --project "$PLUGIN_ROOT"; then
+    echo "error: could not build the plugin's environment at $UV_PROJECT_ENVIRONMENT." >&2
+    echo "The first run after an install or update has to write there. In a" >&2
+    echo "sandboxed session, run this same command once with the sandbox disabled." >&2
+    exit 1
+  fi
+  printf '%s\n' "$PLUGIN_ROOT" > "$BUILT_FROM"
+fi
+
+exec "$CLI" "$@"

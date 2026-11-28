@@ -78,6 +78,40 @@ Other orchestration tools may instead inherit the parent environment wholesale;
 do not assume this tool's minimal-env behavior of them. Check each tool's own
 documentation.
 
+## 4a. How Claude lanes may act
+
+Claude lanes run in Claude Code's auto mode with `--permission-prompts none` (the
+default `--claude-permission-mode auto`): your user settings (deny rules, hooks,
+sandbox) apply, a classifier reviews what they do not settle, and anything that would
+wait on a person is denied instead, so a lane never stalls on a prompt. Lanes' built-in
+tools are the read tools and `Bash`; they have no `Edit` or `Write`, but a shell command
+can still change files, which auto mode reviews and the mutation guard catches. Each
+lane's session transcript is kept, under the session id its lane log records, so later
+analysis can see what the lane did. The log also records the mode the session entered;
+if auto mode was unavailable and it started in Manual mode, the lane fails
+(`permission_mode_unavailable`).
+
+`claude -p` skips the workspace trust prompt, and a lane runs in the reviewed tree, so
+that tree's project settings would configure its own review: its hooks would run on the
+Mac as the lane starts, and its allow, sandbox and env settings could loosen the lane's
+checks; even its deny rules could hide its own files from the reviewer. Auto-mode lanes
+load user settings only, which also keeps the tree's `CLAUDE.md` and `.claude/rules/`
+out of their context; the review templates tell lanes to read those files, and
+`AGENTS.md`, as reviewed content. `bypass` keeps loading user and project settings, hooks
+included.
+
+This is separate from the sandbox override in Section 1: that one is for the Bash
+call that starts the CLI, so the lanes can reach their APIs. It does not loosen what
+the lanes themselves may do.
+
+`--claude-permission-mode bypass` restores the earlier launch (`--permission-mode
+bypassPermissions --no-session-persistence`), for comparison or if auto mode is
+unavailable. It skips permission checks and loads the reviewed tree's project settings,
+whose hooks run, so keep it for trusted code. History: lanes moved to bypass on
+2026-03-04 while a stall was being chased. The stall came from the parent session's
+sandbox leaking into the child through its environment, which the env strip in Section 4
+fixed that same night; bypass was not part of the fix.
+
 ## 5. Timeout policy
 
 Do not pass lane timeouts without evidence of a concrete, high-confidence
@@ -140,27 +174,45 @@ in `mcp_servers.computer-use`
 ```
 
 even though `codex mcp list --json` reports the same `computer-use` entry as
-valid. The triggering condition is the `-c mcp_servers.<name>.enabled=false`
-override, not the plugin itself. Any Codex config entry that Codex accepts on
-read but rejects on override-apply time produces this failure.
+valid. Any Codex config entry that Codex accepts on read but rejects on
+override-apply time produces this failure.
+
+### Plugin-provided servers are handled
+
+The most common trigger is a server that a Codex plugin provides.
+`codex mcp list --json` reports those next to the servers
+`~/.codex/config.toml` declares, but the config has no entry for them. An
+`enabled=false` override for one creates an `mcp_servers.<name>` table holding
+only `enabled`, with no transport, so Codex refuses to start.
+
+`disable-all` lanes avoid this by turning the Codex plugin system off with
+`-c features.plugins=false` and discovering servers under that same override.
+Plugin servers never appear, so no override names them, and no config edit is
+needed. These lanes also do not load plugin skills or hooks. Confirmed on
+`codex-cli` 0.167.0.
+
+If Codex renames this feature, the override does nothing and plugin servers
+fail as described above. `multi-agent-review doctor` probes the exact overrides
+a lane uses, so it warns in that case.
 
 ### How this affects `bin/multi-agent-review`
 
-The kickoff flow issues `-c mcp_servers.<name>.enabled=false` for every
-configured MCP server not on the allowlist:
+What the kickoff flow emits depends on the MCP mode:
 
-- `--mcp-mode disable-all` (the default): disables every configured server,
-  so Codex preflight fails on the first override-incompatible entry. The
+- `--mcp-mode disable-all` (the default): turns the plugin system off, then
+  emits `-c mcp_servers.<name>.enabled=false` for every declared server. Codex
+  preflight fails on the first declared entry that rejects the override. The
   orchestrator correctly degrades to claude-only and exits success, but the
   Codex review lane is skipped.
-- `--mcp-mode allowlist --mcp-allow <csv>`: entries on the allowlist skip the
-  override; entries off it still fail. An allowlist containing every
-  configured server generates zero overrides and lets the review lanes run
-  clean against the user's existing Codex config.
+- `--mcp-mode allowlist --mcp-allow <csv>`: plugins stay on, so this is the way
+  to keep a plugin-provided server inside a lane. Entries on the allowlist skip
+  the override; entries off it still fail, including an off-list plugin server.
+  An allowlist containing every listed server generates zero overrides and lets
+  the review lanes run clean against the user's existing Codex config.
 - Merge lane: always Codex. It defaults to `disable-all` with an empty allowlist,
   independent of the review-lane `--mcp-mode`/`--mcp-allow` flags, because the
   merge step only reads local lane artifacts and has no legitimate reason to
-  talk to MCP servers. If any configured Codex MCP entry is
+  talk to MCP servers. If any declared Codex MCP entry is
   override-incompatible, that default makes the merge lane fail with
   `mcp_failure` even when both review lanes succeed. The merge lane exposes
   its own knobs, `--merge-mcp-mode` and `--merge-mcp-allow`, for users who
@@ -170,22 +222,24 @@ configured MCP server not on the allowlist:
 
 In order of preference:
 
-1. **Fix or disable the offending Codex config entry.** Edit
+1. **Use the default `--mcp-mode disable-all`.** It handles plugin-provided
+   servers with no config edit, so an allowlist kept only to avoid this failure
+   can go.
+2. **Fix or disable the offending declared entry.** Edit
    `~/.codex/config.toml` to either correct the transport for the offending
-   server or set `enabled = false` on the plugin/server block. This clears
-   the failure for every Codex invocation, including the merge lane. It is a
-   change to a global install, so apply it yourself rather than asking an
-   agent to do it.
-2. **Use `--mcp-mode allowlist` with every configured server on the
+   server or set `enabled = false` on its block. This clears the failure for
+   every Codex invocation, including the merge lane. It is a change to a global
+   install, so apply it yourself rather than asking an agent to do it.
+3. **Use `--mcp-mode allowlist` with every listed server on the
    allowlist** to run review lanes. Discover the current list with
    `codex mcp list --json | jq -r '.[].name'`, then pass the full
    comma-separated list via `--mcp-allow`. This is sufficient for the review
    lanes but does not by itself help the merge lane.
-3. **Pass the same allowlist to the merge lane** with
+4. **Pass the same allowlist to the merge lane** with
    `--merge-mcp-mode allowlist --merge-mcp-allow <same-csv>`. These flags
    mirror `--mcp-mode`/`--mcp-allow` but scope to the merge lane only; they
    default to `disable-all` with an empty allowlist to preserve historical
-   behavior. With workarounds 2 and 3 combined, both review lanes and the
+   behavior. With workarounds 3 and 4 combined, both review lanes and the
    merge lane run clean against the user's existing Codex config without any
    `~/.codex/config.toml` edits. Merge-lane mode intentionally omits `auto`.
    The `auto` mode only exists so the review lane can retry once after an MCP
@@ -204,9 +258,17 @@ the merge lane:
    `codex mcp list --json` (accepts the config) vs.
    `codex -c 'mcp_servers.<name>.enabled=false' exec --skip-git-repo-check --sandbox read-only 'say hi'`
    (rejects it). If both succeed, the failure is not this issue.
-3. Apply workaround 1, or workarounds 2 and 3 together, depending on whether
-   the merge lane needs to run. The full allowlist goes to both
-   `--mcp-allow` (review lanes) and `--merge-mcp-allow` (merge lane).
+3. Check whether `<name>` is plugin-provided: it is if
+   `codex mcp list --json` reports it but no `config.toml` declares it as
+   `[mcp_servers.<name>]`. Do not use `features.plugins=false` to decide this,
+   because that flag is what a rename would break. A plugin-provided server
+   failing in `disable-all` mode means the flag had no effect, so check that
+   `codex features list` still shows `plugins`; if it does not, Codex renamed
+   the feature. An off-list plugin server failing in `allowlist` mode needs
+   adding to the allowlist.
+4. For a declared entry, apply workaround 2, or workarounds 3 and 4 together,
+   depending on whether the merge lane needs to run. The full allowlist goes to
+   both `--mcp-allow` (review lanes) and `--merge-mcp-allow` (merge lane).
 
 ### Scope across other tools
 
@@ -216,5 +278,6 @@ affected with a broad surface (it disables every non-allowlisted server). Other
 tools that launch `codex` are affected only insofar as they emit the same
 override form; a tool that never disables MCP servers never triggers it.
 
-The durable fix is correcting or disabling the offending entry in
-`~/.codex/config.toml`.
+Plugin-provided servers need no config change, because `disable-all` lanes keep
+them out. For a declared entry that rejects overrides, the durable fix is still
+correcting or disabling that entry in `~/.codex/config.toml`.

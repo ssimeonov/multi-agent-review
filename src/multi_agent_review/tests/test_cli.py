@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from multi_agent_review.cli import main
+from multi_agent_review.lane_models import LaneModelError
 
 
 class ClaudecodeWarningTests(unittest.TestCase):
@@ -1941,6 +1942,9 @@ class InitCommandTests(unittest.TestCase):
                 "review_standard_path", "default_lens", "backlog",
             ):
                 self.assertIn(key, data)
+            # null means run-time CLI discovery. The config is checked in, so the
+            # scaffold must not name a path that only exists in some clones.
+            self.assertIsNone(data["cli_path"])
             # artifact_root was removed: it was documented/scaffolded but no
             # engine code ever consumed it (see BACKLOG artifact-root-config).
             self.assertNotIn("artifact_root", data)
@@ -1988,12 +1992,13 @@ class InitCommandTests(unittest.TestCase):
                 "example scoped to review.security must not inject on review.default",
             )
 
-    def test_example_config_keys_match_init_scaffold(self) -> None:
+    def test_example_config_matches_init_scaffold(self) -> None:
         """The standalone example config must not drift from the init scaffold.
 
         The scaffold may carry `_`-prefixed helper keys (ignored by the loader);
-        the example omits those. Every other key must match exactly so a
-        consumer copying the example gets the same schema init would produce.
+        the example omits those. Every other key and its value must match
+        exactly so a consumer copying the example gets the same config init
+        would produce.
         """
         # tests/ -> multi_agent_review/ -> src/ -> repo root
         repo_root = Path(__file__).resolve().parents[3]
@@ -2004,8 +2009,8 @@ class InitCommandTests(unittest.TestCase):
             scaffold = json.loads(
                 (Path(td) / ".multi-agent-review" / "config.json").read_text(encoding="utf-8")
             )
-        scaffold_keys = {k for k in scaffold if not k.startswith("_")}
-        self.assertEqual(set(example), scaffold_keys)
+        scaffold_values = {k: v for k, v in scaffold.items() if not k.startswith("_")}
+        self.assertEqual(example, scaffold_values)
 
     def test_never_overwrites_existing_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2026,6 +2031,60 @@ class InitCommandTests(unittest.TestCase):
             self.assertIn("skipped", out)
 
 
+class CliPathDocsContractTests(unittest.TestCase):
+    """Pin the machine-independent `cli_path` contract in the skill and guide.
+
+    `.multi-agent-review/config.json` is checked in and shared. The skill used
+    to persist whatever CLI path it discovered (an absolute plugin-cache or PATH
+    location) into `cli_path`, which broke every other clone and the same clone
+    after the next plugin update. The skill's behavior is its Markdown, so these
+    assertions guard the text against a regression to that instruction.
+    """
+
+    # tests/ -> multi_agent_review/ -> src/ -> repo root
+    REPO_ROOT = Path(__file__).resolve().parents[3]
+    SKILL_MD = REPO_ROOT / "skills" / "multi-review" / "SKILL.md"
+    USER_GUIDE = REPO_ROOT / "skills" / "multi-review" / "references" / "USER-GUIDE.md"
+
+    def test_skill_md_never_persists_discovered_cli_path(self) -> None:
+        text = self.SKILL_MD.read_text(encoding="utf-8")
+        # The retired persist-on-discovery instructions must not reappear.
+        self.assertNotIn("persist the resolved value to `cli_path`", text)
+        self.assertNotIn("writes this file incrementally", text)
+        self.assertIn("override, not a cache", text)
+        self.assertIn("Never write a discovered path to `cli_path`", text)
+
+    def test_documented_schemas_default_cli_path_to_null(self) -> None:
+        for doc in (self.SKILL_MD, self.USER_GUIDE):
+            text = doc.read_text(encoding="utf-8")
+            with self.subTest(doc=doc.name):
+                self.assertIn('"cli_path": null,', text)
+                self.assertNotIn('"cli_path": "./bin/multi-agent-review"', text)
+
+
+_HEALTHY_CODEX_CATALOG = json.dumps(
+    {
+        "models": [
+            {
+                "slug": "top-model",
+                "priority": 1,
+                "visibility": "list",
+                "supported_reasoning_levels": [{"effort": "xhigh"}],
+            }
+        ]
+    }
+)
+
+
+def _override_probes(calls: list[list[str]]) -> list[list[str]]:
+    """Return the recorded ``codex mcp list`` calls that carry enabled=false."""
+    return [
+        args for args in calls
+        if args[-3:] == ["mcp", "list", "--json"]
+        and any("enabled=false" in arg for arg in args)
+    ]
+
+
 class DoctorCommandTests(unittest.TestCase):
     """Tests for the `doctor` preflight subcommand with a controlled environment."""
 
@@ -2043,7 +2102,13 @@ class DoctorCommandTests(unittest.TestCase):
         codex_probe_returncode=0,
         codex_probe_stderr="",
         codex_probe_raises=None,
+        codex_plugin_servers=(),
+        codex_plugins_flag_ignored=False,
+        codex_plugins_off_raises=None,
+        codex_catalog_stdout=_HEALTHY_CODEX_CATALOG,
+        claude_version_stdout="2.1.332 (Claude Code)\n",
         calls=None,
+        extra_env=None,
     ):
         """Run doctor with a fully faked PATH / home / env / subprocess layer.
 
@@ -2054,7 +2119,14 @@ class DoctorCommandTests(unittest.TestCase):
         call (default: one healthy server) and the codex_probe_* knobs control
         the faked override-apply probe (the `-c mcp_servers.*.enabled=false`
         variant); the *_raises knobs, when set, are raised instead of returning.
-        *calls*, when provided, records every fake subprocess argv.
+        *codex_plugin_servers* behave like real plugin servers: they are listed
+        only while plugins are on, and naming one in an enabled=false override
+        fails with `invalid transport`. *codex_plugins_flag_ignored* makes the
+        plugin flag do nothing, as if Codex had renamed the feature.
+        *codex_plugins_off_raises* is raised by a listing that has plugins off
+        but no enabled=false override, which is lane discovery. *calls*, when
+        provided, records every fake subprocess argv. *extra_env* adds to the
+        faked environment.
 
         The fake subprocess.run dispatches on argv and is patched into BOTH the
         cli and runner modules -- the live MCP check runs through
@@ -2069,7 +2141,17 @@ class DoctorCommandTests(unittest.TestCase):
             if calls is not None:
                 calls.append(args)
             if args[-3:] == ["mcp", "list", "--json"]:
-                if "-c" in args:  # override-apply probe
+                plugins_off = (
+                    "features.plugins=false" in args and not codex_plugins_flag_ignored
+                )
+                for server in codex_plugin_servers:
+                    if f"mcp_servers.{server}.enabled=false" in args:
+                        return mock.Mock(
+                            returncode=1,
+                            stdout="",
+                            stderr=f"invalid transport in `mcp_servers.{server}`",
+                        )
+                if any("enabled=false" in arg for arg in args):  # override-apply probe
                     if codex_probe_raises is not None:
                         raise codex_probe_raises
                     return mock.Mock(
@@ -2077,15 +2159,24 @@ class DoctorCommandTests(unittest.TestCase):
                         stdout="[]" if codex_probe_returncode else codex_mcp_stdout,
                         stderr=codex_probe_stderr,
                     )
+                if plugins_off and codex_plugins_off_raises is not None:
+                    raise codex_plugins_off_raises
                 if codex_mcp_raises is not None:
                     raise codex_mcp_raises
-                return mock.Mock(
-                    returncode=codex_mcp_returncode, stdout=codex_mcp_stdout, stderr=""
-                )
+                stdout = codex_mcp_stdout
+                if codex_plugin_servers and not plugins_off:
+                    listed = json.loads(codex_mcp_stdout)
+                    listed += [{"name": server} for server in codex_plugin_servers]
+                    stdout = json.dumps(listed)
+                return mock.Mock(returncode=codex_mcp_returncode, stdout=stdout, stderr="")
+            if args[-2:] == ["debug", "models"]:
+                return mock.Mock(returncode=0, stdout=codex_catalog_stdout)
+            if args[-1:] == ["--version"]:
+                return mock.Mock(returncode=0, stdout=claude_version_stdout)
             stdout = "" if git_worktree_ok else "git: 'worktree' is not a git command"
             return mock.Mock(returncode=0, stdout=stdout)
 
-        env = {"HOME": str(codex_home)}
+        env = {"HOME": str(codex_home), **(extra_env or {})}
         if claudecode:
             env["CLAUDECODE"] = "1"
         out = io.StringIO()
@@ -2195,7 +2286,7 @@ class DoctorCommandTests(unittest.TestCase):
             mcp_line = next(line for line in out.splitlines() if "codex-mcp-config" in line)
             self.assertIn("WARN", mcp_line)
             self.assertIn("mcp list failed (exit=1)", mcp_line)
-            self.assertIn("Repair ~/.codex/config.toml", out)
+            self.assertIn("Repair your Codex config.toml", out)
             self.assertIn("no --mcp-mode setting can bypass", out)
 
     def test_codex_mcp_override_probe_failure_warns_with_allowlist_guidance(self) -> None:
@@ -2223,6 +2314,8 @@ class DoctorCommandTests(unittest.TestCase):
             self.assertIn("rejects the enabled=false override", mcp_line)
             self.assertIn("invalid transport", mcp_line)
             self.assertIn("--mcp-mode allowlist", out)
+            self.assertIn("every server codex mcp list reports", out)
+            self.assertIn("plugin servers included", out)
 
     def test_codex_mcp_override_probe_covers_every_discovered_server(self) -> None:
         """The probe must disable every discovered server, mirroring what a
@@ -2240,13 +2333,174 @@ class DoctorCommandTests(unittest.TestCase):
                 calls=calls,
             )
             self.assertEqual(code, 0)
-            probe_calls = [
-                args for args in calls
-                if args[-3:] == ["mcp", "list", "--json"] and "-c" in args
-            ]
+            probe_calls = _override_probes(calls)
             self.assertEqual(len(probe_calls), 1)
             self.assertIn("mcp_servers.github.enabled=false", probe_calls[0])
             self.assertIn("mcp_servers.notion.enabled=false", probe_calls[0])
+
+    def test_codex_mcp_plugin_server_rejecting_override_reports_ok(self) -> None:
+        """Regression: a server only a plugin provides is listed with plugins
+        on and refuses enabled=false. A lane runs with plugins off and never
+        names it, so doctor, probing what the lane runs, must stay ok."""
+        calls: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._write_codex_config(home, "[mcp_servers.notion]\ncommand = 'notion'\n")
+            code, out = self._run_doctor(
+                ["doctor"],
+                present={"claude", "codex", "uv", "git"},
+                codex_home=home,
+                claudecode=False,
+                codex_plugin_servers=("code-review",),
+                calls=calls,
+            )
+            self.assertEqual(code, 0)
+            mcp_line = next(line for line in out.splitlines() if "codex-mcp-config" in line)
+            self.assertIn("[ok]", mcp_line)
+            self.assertEqual(
+                _override_probes(calls),
+                [
+                    [
+                        "codex",
+                        "-c",
+                        "features.plugins=false",
+                        "-c",
+                        "mcp_servers.notion.enabled=false",
+                        "mcp",
+                        "list",
+                        "--json",
+                    ]
+                ],
+            )
+
+    def test_codex_mcp_warns_when_the_plugin_flag_has_no_effect(self) -> None:
+        """If Codex renames the feature, -c passes the old name through and
+        plugin servers stay listed. A lane would then fail, so doctor must warn
+        rather than report ok."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._write_codex_config(home, "[mcp_servers.notion]\ncommand = 'notion'\n")
+            code, out = self._run_doctor(
+                ["doctor"],
+                present={"claude", "codex", "uv", "git"},
+                codex_home=home,
+                claudecode=False,
+                codex_plugin_servers=("code-review",),
+                codex_plugins_flag_ignored=True,
+            )
+            self.assertEqual(code, 0)
+            mcp_line = next(line for line in out.splitlines() if "codex-mcp-config" in line)
+            self.assertIn("WARN", mcp_line)
+            self.assertIn("invalid transport in `mcp_servers.code-review`", mcp_line)
+
+    def test_codex_mcp_check_reads_the_codex_home_config(self) -> None:
+        """Doctor must inspect the config the codex CLI reads. With CODEX_HOME
+        set, a missing ~/.codex/config.toml is not a problem."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            active = Path(td) / "active"
+            home.mkdir()
+            active.mkdir()
+            (active / "config.toml").write_text(
+                "[mcp_servers.notion]\ncommand = 'notion'\n", encoding="utf-8"
+            )
+            code, out = self._run_doctor(
+                ["doctor"],
+                present={"claude", "codex", "uv", "git"},
+                codex_home=home,
+                claudecode=False,
+                extra_env={"CODEX_HOME": str(active)},
+            )
+            self.assertEqual(code, 0)
+            mcp_line = next(line for line in out.splitlines() if "codex-mcp-config" in line)
+            self.assertIn("[ok]", mcp_line)
+
+    def test_codex_mcp_only_plugin_servers_reports_ok(self) -> None:
+        """With no declared server left, the lane still runs with plugins off,
+        so doctor must still probe that shape and report ok."""
+        calls: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._write_codex_config(home, "[some_other_table]\nkey = 'value'\n")
+            code, out = self._run_doctor(
+                ["doctor"],
+                present={"claude", "codex", "uv", "git"},
+                codex_home=home,
+                claudecode=False,
+                codex_mcp_stdout="[]",
+                codex_plugin_servers=("code-review",),
+                calls=calls,
+            )
+            self.assertEqual(code, 0)
+            mcp_line = next(line for line in out.splitlines() if "codex-mcp-config" in line)
+            self.assertIn("[ok]", mcp_line)
+            self.assertEqual(
+                calls.count(["codex", "-c", "features.plugins=false", "mcp", "list", "--json"]),
+                2,  # lane-shaped discovery, then the probe
+            )
+
+    def test_codex_mcp_probe_runs_the_lane_override_builder_output(self) -> None:
+        """The probe must take its args from the builder a lane uses, not a
+        copy of the logic that can drift."""
+        calls: list[list[str]] = []
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch(
+                "multi_agent_review.cli._build_codex_mcp_overrides",
+                return_value=["-c", "lane.shape=true"],
+            ) as build,
+        ):
+            home = Path(td)
+            self._write_codex_config(home, "[mcp_servers.notion]\ncommand = 'notion'\n")
+            code, _ = self._run_doctor(
+                ["doctor"],
+                present={"claude", "codex", "uv", "git"},
+                codex_home=home,
+                claudecode=False,
+                calls=calls,
+            )
+            self.assertEqual(code, 0)
+            build.assert_called_once_with(
+                "codex", Path.cwd(), "disable-all", "", timeout_sec=10
+            )
+            self.assertIn(["codex", "-c", "lane.shape=true", "mcp", "list", "--json"], calls)
+
+    def test_codex_mcp_unsafe_server_name_warns_with_allowlist_guidance(self) -> None:
+        """A name kickoff cannot build an override for fails the lane the same
+        way, so doctor reports it rather than skipping the probe."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._write_codex_config(home, "[mcp_servers.notion]\ncommand = 'notion'\n")
+            code, out = self._run_doctor(
+                ["doctor"],
+                present={"claude", "codex", "uv", "git"},
+                codex_home=home,
+                claudecode=False,
+                codex_mcp_stdout='[{"name": "my.server"}]',
+            )
+            self.assertEqual(code, 0)
+            mcp_line = next(line for line in out.splitlines() if "codex-mcp-config" in line)
+            self.assertIn("WARN", mcp_line)
+            self.assertIn("could not build the overrides", mcp_line)
+            self.assertIn("--mcp-mode allowlist", out)
+
+    def test_codex_mcp_override_build_oserror_warns(self) -> None:
+        """Building overrides now runs codex, so a launch failure there must
+        warn like every other probe failure instead of crashing doctor."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._write_codex_config(home, "[mcp_servers.notion]\ncommand = 'notion'\n")
+            code, out = self._run_doctor(
+                ["doctor"],
+                present={"claude", "codex", "uv", "git"},
+                codex_home=home,
+                claudecode=False,
+                codex_plugins_off_raises=OSError("codex vanished"),
+            )
+            self.assertEqual(code, 0)
+            mcp_line = next(line for line in out.splitlines() if "codex-mcp-config" in line)
+            self.assertIn("WARN", mcp_line)
+            self.assertIn("codex vanished", mcp_line)
 
     def test_codex_mcp_list_empty_warns(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2281,7 +2535,7 @@ class DoctorCommandTests(unittest.TestCase):
             mcp_line = next(line for line in out.splitlines() if "codex-mcp-config" in line)
             self.assertIn("WARN", mcp_line)
             self.assertIn("mcp list failed (timed out", mcp_line)
-            self.assertIn("Repair ~/.codex/config.toml", out)
+            self.assertIn("Repair your Codex config.toml", out)
 
     def test_codex_missing_falls_back_to_static_toml_check(self) -> None:
         """Without the codex CLI the check degrades to a static TOML parse
@@ -2329,7 +2583,7 @@ class DoctorCommandTests(unittest.TestCase):
             payload = json.loads(out)
             check = next(c for c in payload["checks"] if c["name"] == "codex-mcp-config")
             self.assertEqual(check["status"], "warn")
-            self.assertIn("Repair ~/.codex/config.toml", check["fix"])
+            self.assertIn("Repair your Codex config.toml", check["fix"])
             self.assertIn("mcp_failure", check["fix"])
 
     def test_claudecode_warns_without_failing(self) -> None:
@@ -2360,6 +2614,38 @@ class DoctorCommandTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("git-worktree", out)
 
+    def _claude_version_check(self, home: Path, version_stdout: str) -> tuple[int, dict]:
+        self._write_codex_config(home, "[mcp_servers.codex]\n")
+        code, out = self._run_doctor(
+            ["doctor", "--output", "json"],
+            present={"claude", "codex", "uv", "git"},
+            codex_home=home,
+            claudecode=False,
+            claude_version_stdout=version_stdout,
+        )
+        checks = {check["name"]: check for check in json.loads(out)["checks"]}
+        return code, checks["claude-version"]
+
+    def test_claude_older_than_the_auto_mode_floor_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            code, check = self._claude_version_check(Path(td), "2.1.322 (Claude Code)\n")
+        self.assertEqual(code, 1)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("2.1.323", check["detail"])
+        self.assertIn("--claude-permission-mode bypass", check["fix"])
+
+    def test_claude_at_the_floor_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            code, check = self._claude_version_check(Path(td), "2.1.323 (Claude Code)\n")
+        self.assertEqual(code, 0)
+        self.assertEqual(check["status"], "ok")
+
+    def test_unreadable_claude_version_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            code, check = self._claude_version_check(Path(td), "")
+        self.assertEqual(code, 0)
+        self.assertEqual(check["status"], "warn")
+
     def test_json_output_is_machine_readable(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -2376,8 +2662,135 @@ class DoctorCommandTests(unittest.TestCase):
             names = {check["name"] for check in payload["checks"]}
             self.assertEqual(
                 names,
-                {"claude", "codex", "codex-mcp-config", "uv", "git-worktree", "claudecode-sandbox"},
+                {
+                    "claude",
+                    "claude-version",
+                    "codex",
+                    "codex-mcp-config",
+                    "lane-models",
+                    "uv",
+                    "git-worktree",
+                    "claudecode-sandbox",
+                },
             )
+
+    def _lane_models_check(self, home: Path, **run_doctor_kwargs) -> dict:
+        _, out = self._run_doctor(
+            ["doctor", "--output", "json"],
+            present={"claude", "codex", "uv", "git"},
+            codex_home=home,
+            claudecode=False,
+            **run_doctor_kwargs,
+        )
+        checks = {check["name"]: check for check in json.loads(out)["checks"]}
+        return checks["lane-models"]
+
+    def test_lane_models_reports_what_lanes_would_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            check = self._lane_models_check(Path(td))
+        self.assertEqual(check["status"], "ok")
+        self.assertEqual(
+            check["detail"],
+            "claude: opus, effort xhigh (latest); codex: top-model, effort xhigh (latest)",
+        )
+
+    def test_lane_models_warns_when_codex_would_fall_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._write_codex_config(home, 'model = "newer-than-catalog"\n')
+            check = self._lane_models_check(home)
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("newer-than-catalog", check["detail"])
+        self.assertIn("upgrade the codex CLI", check["detail"])
+
+    def test_lane_models_warning_does_not_fail_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._write_codex_config(home, "[mcp_servers.codex]\ncommand = 'codex'\n")
+            code, out = self._run_doctor(
+                ["doctor", "--output", "json"],
+                present={"claude", "codex", "uv", "git"},
+                codex_home=home,
+                claudecode=False,
+                codex_catalog_stdout="not json",
+            )
+        checks = {check["name"]: check for check in json.loads(out)["checks"]}
+        self.assertEqual(checks["lane-models"]["status"], "warn")
+        self.assertEqual(code, 0)
+
+    def test_lane_models_fails_on_a_bad_models_config(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("multi_agent_review.cli.select_lane_model", side_effect=LaneModelError("bad models key")),
+        ):
+            check = self._lane_models_check(Path(td))
+        self.assertEqual(check["status"], "fail")
+        self.assertEqual(check["detail"], "bad models key")
+        self.assertIn("config.json", check["fix"])
+
+
+
+class ClaudePermissionModeFlagTests(unittest.TestCase):
+    """--claude-permission-mode reaches every place a Claude lane is launched from."""
+
+    def test_kickoff_defaults_to_auto(self) -> None:
+        with mock.patch("multi_agent_review.cli.run_kickoff", return_value=0) as kickoff_mock:
+            code = main(["kickoff", "--wave", "w-mode", "--changed-files", "a.py"])
+        self.assertEqual(code, 0)
+        self.assertEqual(kickoff_mock.call_args.args[0].claude_permission_mode, "auto")
+
+    def test_kickoff_passes_bypass_through(self) -> None:
+        with mock.patch("multi_agent_review.cli.run_kickoff", return_value=0) as kickoff_mock:
+            code = main(
+                ["kickoff", "--wave", "w-mode", "--changed-files", "a.py", "--claude-permission-mode", "bypass"]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(kickoff_mock.call_args.args[0].claude_permission_mode, "bypass")
+
+    def test_kickoff_rejects_an_unknown_mode(self) -> None:
+        stderr = io.StringIO()
+        with (
+            mock.patch("multi_agent_review.cli.run_kickoff", return_value=0) as kickoff_mock,
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            main(["kickoff", "--wave", "w-mode", "--claude-permission-mode", "dontAsk"])
+        self.assertEqual(raised.exception.code, 2)
+        kickoff_mock.assert_not_called()
+
+    def test_launch_lane_passes_the_mode_to_run_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "prompt.txt").write_text("prompt", encoding="utf-8")
+            (root / "mcp.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+            with mock.patch("multi_agent_review.cli.run_lane", return_value=0) as run_lane_mock:
+                code = main(
+                    [
+                        "launch-lane", "--lane", "claude", "--provider", "claude",
+                        "--worktree", str(root), "--prompt-file", "prompt.txt",
+                        "--report-file", "report.md", "--log-file", "lane.log",
+                        "--exit-file", "lane.exit", "--stream-file", "stream.jsonl",
+                        "--claude-mcp-config", "mcp.json", "--claude-permission-mode", "bypass",
+                    ]
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(run_lane_mock.call_args.kwargs["claude_permission_mode"], "bypass")
+
+    def test_global_merge_passes_the_mode_through(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("a-integrated.md", "b-integrated.md"):
+                (root / name).write_text("# report\n", encoding="utf-8")
+            with mock.patch("multi_agent_review.cli.run_global_merge", return_value=0) as gm_mock:
+                code = main([
+                    "global-merge",
+                    "--wave", "w-gm",
+                    "--worktree", str(root),
+                    "--reports", str(root / "a-integrated.md"), str(root / "b-integrated.md"),
+                    "--output-report", "out.md",
+                ])
+        self.assertEqual(code, 0)
+        self.assertEqual(gm_mock.call_args.kwargs["claude_permission_mode"], "auto")
 
 
 if __name__ == "__main__":

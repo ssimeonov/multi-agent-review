@@ -74,7 +74,11 @@ development, from a checkout). All target-repo paths below are relative to the
 repo root.
 
 Run the checks below once per repo per session, before the first real review.
-Persist resolved values to `.multi-agent-review/config.json`.
+Persist to `.multi-agent-review/config.json` only what the checks below say to
+persist (an accepted migration, the review standard, the backlog wiring, a
+user-supplied repo-relative `cli_path`), under the shared-file rule in "Config
+Schema". Everything else resolved here, the discovered CLI path included, lives
+in the session only.
 
 ### Config Location and Migration
 
@@ -85,8 +89,10 @@ written by `init`.
 - `.multi-agent-review/config.json` exists: use it.
 - Only the legacy `config/review-config.json` exists: honor it for this run, then
   offer to migrate -- move its content to `.multi-agent-review/config.json` and
-  add `config_version: 2`. The engine still reads the legacy path but prints a
-  deprecation notice on every run, so migrating also silences that.
+  add `config_version: 2`, carrying `cli_path` over only when it is
+  repo-relative (otherwise write `null`; see "CLI Discovery"). The engine still
+  reads the legacy path but prints a deprecation notice on every run, so
+  migrating also silences that.
 - Neither exists: this repo is not wired. A bare `/multi-review` routes to help and
   offers `init` (Section 0). For an explicit review request, offer to run
   `multi-agent-review init` (scaffolds `.multi-agent-review/config.json` plus an
@@ -108,7 +114,7 @@ written by `init`.
 ```json
 {
   "config_version": 2,
-  "cli_path": "./bin/multi-agent-review",
+  "cli_path": null,
   "worktree_root": ".review-worktrees",
   "review_standard_path": null,
   "default_lens": null,
@@ -117,7 +123,7 @@ written by `init`.
 ```
 
 - `config_version`: schema version. This skill expects `2`; see migration above.
-- `cli_path`: path to the `multi-agent-review` binary (resolved by CLI Discovery below).
+- `cli_path`: optional explicit override for the `multi-agent-review` binary, as a repo-relative path (e.g. `./bin/multi-agent-review` in a repo that carries its own shim). Default: `null` -- discover the CLI at run time, every session, without writing anything (see "CLI Discovery" below). It is an override, not a cache.
 - `worktree_root`: directory under which both the engine's isolated review worktrees AND the skill's fix worktrees are created, plus the cleanup that manages them (default: `.review-worktrees`, relative to repo root).
 - `review_standard_path`: path to a project-level review standard document (coding standards, review checklists). Default: `null`. See "Review Standard Discovery" below.
 - `default_lens`: name of the lens applied to every partition when the user does not name one. Default: `null` -- fall through to the template catalog's `default_lens`, then the packaged default template (which is NOT a named lens; `--lens` is omitted at dispatch). See "Lens Resolution" in Section 2.
@@ -125,31 +131,64 @@ written by `init`.
   - `{"kind": "file", "path": "BACKLOG.md"}` -- a backlog file, path relative to the repo root. Fully supported: digest injection via `--backlog-path`, auto-append via `backlog-append`.
   - `{"kind": "custom", "instructions": "<free-form>"}` -- an external tracker (Jira, Notion, ...). The instructions tell YOU (the skill) how to query it and how to push new entries; you compose the digest yourself and inject it via `--template-vars-json '{"known_backlog_md": ...}'`, and push new entries per the instructions. No dedicated backend code exists -- follow the instructions best-effort, creating tools as needed.
   - `{"kind": "none"}` -- the user was asked and answered "none". Legacy behavior: ephemeral backlog extraction only. Never re-ask.
+- `models`: optional per-provider overrides, `{"claude": {"model": ..., "effort": ...}, "codex": {...}}`. Omit it so lanes track the latest models automatically. A string pins a setting and `null` hands it back to the CLI. The CLI reads this key; the skill does not need to pass anything, and should not add a pin unless the user asks, because a pin stops tracking new releases.
 
-All fields except `config_version` are optional with sensible defaults. The skill writes this file incrementally as each check completes.
+All fields except `config_version` are optional with sensible defaults.
+
+**The file is checked in and shared, so it must stay machine-independent.**
+Every clone reads the same file. Write a key only to record a user's decision
+or a repo-level fact that holds in every clone (a repo-relative path, a lens
+name, a backlog kind), and only when the value actually changes: edit that key
+in place and leave `_comment` and every other byte as they were. Never write an
+absolute or `~`-prefixed path, or anything resolved from the current machine
+(plugin root, `PATH`, environment variables). A run with nothing new to record
+leaves the file byte-for-byte unchanged.
 
 ### CLI Discovery
 
-The skill needs a working `multi-agent-review` CLI. Resolve it in this order;
-first hit wins. Validate the chosen binary with
-`multi-agent-review list-templates --output json` (confirms it runs and the
-template catalog loads), then persist the resolved value to `cli_path`.
+The skill needs a working `multi-agent-review` CLI. `cli_path` is an explicit
+override, not a cache: resolve the CLI in every session and keep the result in
+the session only. Never write a discovered path to `cli_path`. The plugin root
+is replaced on every plugin update and `PATH` differs per machine, so a
+persisted discovery result breaks every other clone, and this one after the
+next plugin update.
 
-1. `cli_path` in `.multi-agent-review/config.json`, when set and runnable.
+Resolve in this order. The first candidate that passes
+`<candidate> list-templates --output json` (it runs and the template catalog
+loads) wins.
+
+1. **Configured override**: a non-null `cli_path`. Honor it only when it is
+   repo-relative -- not absolute, not `~`-prefixed, and still inside the repo
+   once resolved against the repo root -- and runnable.
+   - Absolute, `~`-prefixed, or outside the repo (typically a
+     `~/.claude/plugins/cache/...` path written by an older skill version):
+     this is machine-specific drift. Do not use it. Tell the user it is bound
+     to one machine (and, for a plugin-cache path, to one plugin version),
+     offer to reset it to `null`, and continue with step 2.
+   - Repo-relative but not runnable: report the broken override and continue
+     with step 2. Leave the value for the user to fix or clear.
 2. **The plugin's own bundled shim**: when this skill runs from an installed
    plugin, resolve its plugin root and use `<plugin-root>/bin/multi-agent-review`.
    Prefer `${CLAUDE_PLUGIN_ROOT}` when that env var is set. Otherwise derive the
    root from this skill's own location: this `SKILL.md` sits at
    `<plugin-root>/skills/multi-review/SKILL.md`, so the bundled shim is two directories
-   up from it, then `bin/` -- `<plugin-root>/bin/multi-agent-review`.
+   up from it, then `bin/` -- `<plugin-root>/bin/multi-agent-review`. The first run
+   after an install or update builds the shim's environment. If the shim reports it
+   could not build, rerun the same command with the sandbox disabled instead of
+   moving to step 3: a `PATH` install can be a different version.
 3. `multi-agent-review` on `PATH` (a `uv tool install` of the package exposes it).
 4. A consumer `./bin/multi-agent-review` shim in the target repo.
-5. **None found: ask the user.** Mention the two install routes --
-   `uv tool install git+<repo-url>` (or `uv tool install /path/to/checkout`), and
-   the `MULTI_AGENT_REVIEW_HOME` dev override every shim honors first.
+5. **None found: ask the user.** Recommend the machine-local routes, which need
+   nothing in the config: `uv tool install git+<repo-url>` (or
+   `uv tool install /path/to/checkout`) to put the CLI on `PATH`, or the
+   `MULTI_AGENT_REVIEW_HOME` dev override every shim honors first. If the user
+   gives a path instead, persist it to `cli_path` only when it is repo-relative
+   (a shim checked into the repo works in every clone). An absolute or
+   out-of-repo path is machine-specific: say so, use it for this session only,
+   and recommend the machine-local routes for a durable setup.
 
 All example commands below spell the binary `multi-agent-review`; substitute the
-resolved path (`cli_path`).
+CLI path this session resolved.
 
 ### Prerequisite Preflight (doctor)
 
@@ -165,7 +204,8 @@ each `status` in `ok | warn | fail`.
 
 - **Any `fail`**: stop before kickoff and surface each failing check's `detail`
   and `fix` (missing `claude`/`codex`/`uv`, absent Codex MCP config in
-  `~/.codex/config.toml`, unusable `git worktree`). These are prerequisites no
+  `~/.codex/config.toml` or `$CODEX_HOME/config.toml`, unusable `git worktree`).
+  These are prerequisites no
   marketplace can install -- report them with fix instructions instead of failing
   mid-kickoff.
 - **`warn` entries** (the CLAUDECODE sandbox advisory; a Codex config naming no
@@ -552,11 +592,13 @@ When fix mode was active, also:
 - `## Unfixed` -- skipped findings with reasons.
 - `## Test Results` -- test command and pass/fail counts.
 
+Both documents end with `## Review Models`, which the CLI appends after the agents finish: the model and effort behind each lane, and why, when a lane fell back from the latest model. A global merge names only its own lane there; each kickoff's report and `result.json` name the models that kickoff used. If a lane fell back, tell the user and pass on its reason.
+
 Parse these headings to extract severity counts and finding details for the user-facing summary.
 
 ### Presenting Results
 
-Use the deterministic `review-summarize` formatter for all result output. Never hand-format the tree. `review-summarize` is the sibling shim to `multi-agent-review`; it resolves the same way (CLI Discovery in Section 1 -- plugin `bin/`, PATH, or the `cli_path` sibling). Substitute the resolved path for `review-summarize` below.
+Use the deterministic `review-summarize` formatter for all result output. Never hand-format the tree. `review-summarize` is the sibling shim to `multi-agent-review`: use the one in the same directory as the CLI this session resolved (CLI Discovery in Section 1 -- the plugin `bin/`, the `PATH` install, the repo `./bin/`, or the directory of a configured `cli_path`). Like the CLI, it is resolved per session and never written to the config. Substitute the resolved path for `review-summarize` below.
 
 **Steps:**
 

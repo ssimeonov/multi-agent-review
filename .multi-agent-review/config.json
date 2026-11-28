@@ -7,7 +7,8 @@
     "worktree_root: directory under which isolated review worktrees are created.",
     "review_standard_path: optional path to a repo review-standard document.",
     "default_lens: optional lens name selected when the caller names none.",
-    "backlog: optional {kind, path} wiring for durable-backlog integration."
+    "backlog: optional {kind, path} wiring for durable-backlog integration.",
+    "models: optional per-provider {model, effort} overrides; omit it to track the latest models automatically."
   ],
   "config_version": 2,
   "cli_path": "./bin/multi-agent-review",

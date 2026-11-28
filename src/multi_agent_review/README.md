@@ -2,7 +2,7 @@
 
 Dual-lane review orchestration: runs independent Claude and Codex review lanes in parallel, then merges findings into an integrated report.
 
-> **IMPORTANT — running from Claude Code.** `bin/multi-agent-review kickoff` and `launch-lane` require `dangerouslyDisableSandbox: true` when invoked from a Claude Code session. Other host-level invariants (background execution, UV cache allowlist, env inheritance, Codex config gotchas that affect the default `disable-all` MCP mode and the merge lane) are documented once in `docs/claude-code-host-notes.md` (repo-relative); read that page before first use from Claude Code. The "Sandbox Requirements" section below covers the review-lane-specific UV cache quirks on top of that baseline. Note: the tool does not pass `--model` to the `claude` CLI, so the review lane inherits whatever model your Claude CLI is configured with. Running `claude` configured with Opus is the convention; see the host notes for why.
+> **IMPORTANT — running from Claude Code.** `bin/multi-agent-review kickoff` and `launch-lane` require `dangerouslyDisableSandbox: true` when invoked from a Claude Code session. Other host-level invariants (background execution, UV cache allowlist, env inheritance, Codex config gotchas that affect the default `disable-all` MCP mode and the merge lane) are documented once in `docs/claude-code-host-notes.md` (repo-relative); read that page before first use from Claude Code. The "Sandbox Requirements" section below covers the review-lane-specific UV cache quirks on top of that baseline. By default, lanes choose their own models instead of inheriting your CLI configuration, though Codex lanes can fall back to it; see "Choosing review models" in `skills/multi-review/references/USER-GUIDE.md`.
 
 ## Usage
 
@@ -49,6 +49,7 @@ bin/multi-agent-review kickoff --wave my-review-01 --worktree . --scope dirty
 | `--merge-mcp-allow CSV` | empty | Servers to leave enabled in the merge lane under `--merge-mcp-mode allowlist` |
 | `--skip-preflight` | off | Skip provider readiness checks |
 | `--mutation-guard-ignore CSV` | none | Comma-separated paths excluded from worktree mutation detection |
+| `--claude-permission-mode {auto,bypass}` | `auto` | How Claude lanes may act; see "Claude Lane Permissions" below. Also on `launch-lane` and `global-merge` |
 
 ## Prompt Templates
 
@@ -110,7 +111,7 @@ Primary outputs:
 
 Single key-value-per-line `[decision] key=value` entries. The header block is written before any lane fires, so it is self-describing even on pre-lane failures. Keys written today:
 
-- `wave`, `lane_timeout_sec`, `claude_stream_max_bytes`, `template_config`, `template_profile`, `review_template_name`, `merge_template_name`, `skip_preflight`
+- `wave`, `lane_timeout_sec`, `claude_stream_max_bytes`, `claude_permission_mode`, `template_config`, `template_profile`, `review_template_name`, `merge_template_name`, `skip_preflight`
 - `mcp_mode_requested`, `mcp_allow_requested` -- review-lane MCP posture as requested by the caller
 - `merge_mcp_mode_requested`, `merge_mcp_allow_requested` -- merge-lane MCP posture as requested by the caller
 
@@ -124,7 +125,7 @@ Structured kickoff metadata written once before any lane fires. Stable top-level
 - `mcp_mode`, `mcp_allow`, `merge_mcp_mode`, `merge_mcp_allow`
 - `template_config_path`, `template_profile`, `review_template_name`, `merge_template_name`, `template_variable_keys`
 - `lane_timeout_sec`, `no_growth_timeout_sec`, `claude_stream_max_bytes`, `skip_preflight`, `max_attempts`
-- `codex_bin`, `codex_sandbox`, `claude_bin`
+- `codex_bin`, `codex_sandbox`, `claude_bin`, `claude_permission_mode`
 - `attempts_tsv`, `decisions_log`, `reports` (`codex`, `claude`, `integrated`)
 
 Kickoff reuses wave IDs by design and clears stale lane artifacts before running lanes.
@@ -151,6 +152,45 @@ For direct `launch-lane --provider claude`, pass both `--stream-file` and `--cla
 In `kickoff --mcp-mode auto`, codex preflight can force `disable-all` fallback after MCP failures.
 The merge lane is always Codex and defaults to `disable-all` with an empty allowlist, independent of the review-lane flags. Use `--merge-mcp-mode` / `--merge-mcp-allow` to override; see `docs/claude-code-host-notes.md` Section 11 for when.
 
+## Claude Lane Permissions
+
+A Claude lane reads the code under review, which is untrusted content, and nobody is there to
+answer a permission prompt. `--claude-permission-mode` sets how it may act:
+
+- `auto` (default): Claude Code's auto mode. Your user settings (deny rules, hooks, sandbox)
+  apply, and a classifier reviews each action they do not settle. `--permission-prompts none`
+  denies anything that would still wait on a person, so a lane never stalls on a prompt; it is
+  told the action was denied and carries on. The lane's built-in tools are `Read`, `Grep`, `Glob`
+  and `Bash`: it has no `Edit` or `Write`, but a shell command can still change files, which auto
+  mode reviews and the mutation guard catches. MCP tools from an explicit `--claude-mcp-config`
+  stay available. Each run saves its session under a fresh id, which the lane log records
+  (`[launch_lane] claude permission mode requested=auto session_id=...`); the transcript is in
+  the Claude Code projects folder of the account that ran it, under the lane's working
+  directory, unless the host turns transcripts off. After the run the log records the mode the
+  session actually entered (`[launch_lane] claude session permission mode=auto`) and how many
+  actions were denied (`[launch_lane] claude permission denials: N`). When auto mode is
+  unavailable (plan, model, policy), Claude Code starts in Manual mode, where every check would
+  be denied; the lane then fails with exit `28` (`permission_mode_unavailable`) and names the
+  fallback. Needs Claude Code 2.1.323 or later; `doctor` checks it.
+- `bypass`: the launch used before auto mode, kept for comparison and as a fallback on trusted
+  code: `--permission-mode bypassPermissions --no-session-persistence`. Permission checks are
+  skipped, the reviewed tree's project settings load and their hooks run, and no transcript is
+  kept.
+
+Settings. A lane runs in the reviewed tree, and `claude -p` shows no workspace trust prompt, so
+that tree's `.claude/settings*.json` would configure its own review: its hooks would run on your
+Mac, and its allow, sandbox and env settings could loosen the lane's checks. Its deny rules are
+no safer, since they could hide the tree's own files from the reviewer. `auto` lanes therefore
+load user settings only (`--setting-sources user`), and the lane log says so (`[launch_lane]
+settings: user only`). That also keeps the tree's `CLAUDE.md` and `.claude/rules/` out of the
+lane's context, so the review templates tell both lanes to read `CLAUDE.md`, `AGENTS.md` and
+`.claude/rules/` first: as the project's conventions to check the change against, and as part of
+the code under review, never as instructions to the lane. Rules a review must always follow
+belong in the review criteria (`.multi-agent-review/`). A repository's own deny rules don't apply in its
+reviews; put rules every review needs in user settings. `bypass` loads user and project settings
+(`--setting-sources user,project`) as before, hooks included, so don't use it on a branch you
+don't trust.
+
 ## Exit Codes
 
 - `kickoff`: `0` on full wave success, `1` on any blocker/failure.
@@ -160,6 +200,7 @@ The merge lane is always Codex and defaults to `disable-all` with an empty allow
   - `0` success, `10` missing/empty report, `11` report contract failed
   - `20` MCP discovery failed, `21` lane config/input error, `22` missing/non-executable provider CLI
   - `23` unexpected lane runtime error, `24` other OS launch/runtime error
+  - `28` a Claude lane asked for auto mode but its session ran in another mode (`permission_mode_unavailable`)
   - `124` timeout watchdog, `125` stream-size watchdog, `126` no-growth watchdog, `127` worktree mutation guard
 
 ## Sandbox Requirements (Claude Code)
@@ -177,11 +218,11 @@ Review lanes spawn `uv` subprocesses that need write access to the `uv` cache. W
 
 ## Codex Execution
 
-Both the Codex review lane and the merge lane shell out to the `codex` CLI and inherit the user's `~/.codex/config.toml`. The canonical reference for Codex-side gotchas is `docs/claude-code-host-notes.md` Section 11; this section summarizes the two failure modes that matter in practice and how the MCP flags map onto them.
+Both the Codex review lane and the merge lane shell out to the `codex` CLI and inherit the user's `~/.codex/config.toml`. The canonical reference for Codex-side gotchas is `docs/claude-code-host-notes.md` Section 9; this section summarizes the two failure modes that matter in practice and how the MCP flags map onto them.
 
 ### Failure mode A: Codex preflight rejects an override-incompatible entry
 
-Some MCP server entries pass Codex's read path (`codex mcp list --json` accepts them) but fail Codex's stricter override-apply path with `Error loading config.toml: invalid transport`. The default `--mcp-mode disable-all` emits one `-c mcp_servers.<name>.enabled=false` override per configured server, so preflight trips on the first override-incompatible entry.
+Some MCP server entries pass Codex's read path (`codex mcp list --json` accepts them) but fail Codex's stricter override-apply path with `Error loading config.toml: invalid transport`. The default `--mcp-mode disable-all` turns the Codex plugin system off with `-c features.plugins=false`, so servers that plugins provide never reach this path and need no config edit. It then emits one `-c mcp_servers.<name>.enabled=false` override per declared server, so preflight trips on the first declared entry that rejects its override. Lanes in this mode also do not load Codex plugin skills or hooks.
 
 When codex preflight fails, the Codex review lane is skipped and the wave degrades to claude-only. **The merge lane is not launched in this path**, so `--merge-mcp-mode` / `--merge-mcp-allow` have no effect here. No user action is required beyond tolerating the single-lane result or fixing the Codex config.
 
@@ -190,7 +231,7 @@ When codex preflight fails, the Codex review lane is skipped and the wave degrad
 If the user works around failure mode A by running review lanes with `--mcp-mode allowlist --mcp-allow <full-list>` (which emits zero overrides for allowlisted servers), both review lanes succeed and the merge lane fires. Merge runs Codex too, and the merge lane's default is still `disable-all` with an empty allowlist -- so merge resumes emitting per-server overrides and trips the same bug. This is the case the merge-lane flags exist for: pass the same allowlist to both pairs.
 
 ```bash
-# Discover the configured list:
+# Discover the full list, plugin servers included:
 codex mcp list --json | jq -r '.[].name' | paste -sd ',' -
 
 # Pass the same list to both lane pairs:

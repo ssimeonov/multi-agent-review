@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from multi_agent_review.config import CONFIG_RELATIVE_PATH, CONFIG_VERSION
 from multi_agent_review.runner import (
     LaneMcpDiscoveryError,
     _discover_codex_mcp_servers,
@@ -34,24 +35,25 @@ BIN_DIR = REPO_ROOT / "bin"
 EXAMPLES_DIR = REPO_ROOT / "examples"
 INTEGRATION_TMP = REPO_ROOT / "tmp" / "integration-tests"
 
-# Cheap models keep the suite affordable. Claude lanes honor ANTHROPIC_MODEL
-# (the review runner does not pass --model); codex lanes use the codex CLI's
+# Cheap models keep the suite affordable. Reviews otherwise run the latest top
+# models at high effort, so fixture repos hand both choices back to the CLIs:
+# Claude lanes then honor ANTHROPIC_MODEL, and codex lanes use the codex CLI's
 # configured default model.
 CHEAP_CLAUDE_MODEL = "claude-haiku-4-5-20251001"
+_CLI_CHOOSES_MODEL = {"model": None, "effort": None}
+_FIXTURE_REVIEW_CONFIG = {
+    "config_version": CONFIG_VERSION,
+    "models": {"claude": _CLI_CHOOSES_MODEL, "codex": _CLI_CHOOSES_MODEL},
+}
 
 # Host context that leaks into child agent processes and breaks or misroutes
 # them: CLAUDECODE makes the claude CLI refuse nested launches (the review
-# runner strips it itself); AGENT_DELEGATION_CONFIG/ROOT and
-# COLLAB_SESSION_ID are stripped defensively so no host context leaks into
-# lane children.
+# runner strips it itself).
 _STRIP_ENV_VARS = (
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
     "SANDBOX_RUNTIME",
     "VIRTUAL_ENV",
-    "AGENT_DELEGATION_CONFIG",
-    "AGENT_DELEGATION_ROOT",
-    "COLLAB_SESSION_ID",
     "CODEX_THREAD_ID",
     "UV_CACHE_DIR",
     "MULTI_AGENT_REVIEW_HOME",
@@ -237,6 +239,10 @@ def fixture_repo(integration_tmp):
             "Scratch fixture repo created by multi-agent-review integration tests.\n",
             encoding="utf-8",
         )
+        # Committed, because lanes read the config from a worktree at HEAD.
+        config_path = repo / CONFIG_RELATIVE_PATH
+        config_path.parent.mkdir()
+        config_path.write_text(json.dumps(_FIXTURE_REVIEW_CONFIG) + "\n", encoding="utf-8")
         _git(repo, "init", "-q", "-b", "main")
         _git(repo, "add", ".")
         _git(repo, "commit", "-q", "-m", "baseline")

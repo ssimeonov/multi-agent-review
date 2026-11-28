@@ -17,6 +17,11 @@ Python package. Packaging mistakes surface only after install, so scrutinize:
   Anything durable (the `uv` venv, caches) must land under `CLAUDE_PLUGIN_DATA`,
   never under `CLAUDE_PLUGIN_ROOT`. Flag any code or shim that writes state into
   the plugin root.
+- A skill's shell commands do not receive `CLAUDE_PLUGIN_ROOT` or
+  `CLAUDE_PLUGIN_DATA`, and may run in a sandbox that blocks writes outside the
+  working directory. Flag anything an installed plugin needs at run time that
+  depends on those variables being set, or that writes once the environment is
+  built.
 - Resource access inside the package must use `importlib.resources` (or an
   equivalent that survives being zipped/installed), not `__file__`-relative path
   math that breaks in a wheel. Flag `Path(__file__).parent / ...` reaching for

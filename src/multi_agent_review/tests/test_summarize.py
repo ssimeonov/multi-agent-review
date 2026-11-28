@@ -141,6 +141,35 @@ class TestFormatTreeMultiWave:
         assert "Changes" not in w2_section
 
 
+class TestFormatTreeModels:
+    """Each lane line names the model it ran on, when that is known."""
+
+    def _tree(self, agent: dict) -> str:
+        result = {
+            "status": "success",
+            "integrated_report": "/r/integrated.md",
+            "agents": {"codex": {"id": "codex", "report": "/r/codex.md", **agent}},
+            "merge": {"status": "skipped"},
+        }
+        return format_tree([result])
+
+    def test_model_and_effort_on_a_review_line(self):
+        tree = self._tree({"status": "success", "model": "a-model", "effort": "xhigh"})
+        assert "Review by codex (a-model, xhigh): /r/codex.md" in tree
+
+    def test_model_without_effort(self):
+        tree = self._tree({"status": "success", "model": "a-model", "effort": None})
+        assert "Review by codex (a-model): /r/codex.md" in tree
+
+    def test_model_on_a_failure_line(self):
+        tree = self._tree({"status": "failed", "reason": "lane_timeout", "model": "a-model", "effort": "xhigh"})
+        assert "Review by codex (a-model, xhigh): FAILED -- lane_timeout" in tree
+
+    def test_unknown_model_keeps_the_plain_line(self):
+        tree = self._tree({"status": "success"})
+        assert "Review by codex: /r/codex.md" in tree
+
+
 class TestFormatTreeFailure:
     """Failure cases."""
 

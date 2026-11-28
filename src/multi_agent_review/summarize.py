@@ -16,6 +16,15 @@ def _indent(level: int) -> str:
     return "  " * level
 
 
+def _model_suffix(agent: dict) -> str:
+    """Render the ' (<model>, <effort>)' a lane ran on, when it is known."""
+    model = agent.get("model")
+    if not model:
+        return ""
+    effort = agent.get("effort")
+    return f" ({model}, {effort})" if effort else f" ({model})"
+
+
 def _agent_line(label: str, agent: dict, level: int) -> str | None:
     """Render a single 'Review by <id>: <path>' or failure line."""
     status = agent.get("status", "failed")
@@ -24,11 +33,12 @@ def _agent_line(label: str, agent: dict, level: int) -> str | None:
     reason = agent.get("reason")
     if status == "skipped":
         return None
+    by = f"{label} by {agent_id}{_model_suffix(agent)}"
     if status == "failed":
         reason_msg = reason or "unknown"
-        return f"{_indent(level)}{label} by {agent_id}: FAILED -- {reason_msg}"
+        return f"{_indent(level)}{by}: FAILED -- {reason_msg}"
     if report:
-        return f"{_indent(level)}{label} by {agent_id}: {report}"
+        return f"{_indent(level)}{by}: {report}"
     return None
 
 

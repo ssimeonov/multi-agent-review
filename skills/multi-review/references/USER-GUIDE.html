@@ -98,8 +98,9 @@ reading is the only edited source; the HTML is regenerated from it by
 </li>
 <li>
 <p>Different agents, e.g., Claude &amp; Codex, find different issues. This plugin 
-  automatically launches reviews across both Claude and Codex, with the models your
-  claude and codex CLIs are configured to use, and integrates their findings.</p>
+  automatically launches reviews across both Claude and Codex on each vendor's
+  latest top model at high effort, integrates their findings, and records which
+  models ran. See <a href="#choosing-review-models">Choosing review models</a>.</p>
 </li>
 <li>
 <p>Code reviews tend to report the same issues over and over again. This plugin can 
@@ -328,13 +329,15 @@ by an installer.</p>
   prompt-templates.yaml  # optional replace-by-name overlay of packaged prompts
 </code></pre>
 <h3 id="configjson-the-wiring-layer">config.json (the wiring layer)</h3>
-<p>Declarative values with unambiguous right answers. A ready-to-copy example
-lives at <code>examples/multi-agent-review-config.example.json</code>; copy it to
+<p>Declarative values with unambiguous right answers. The file is checked in and
+shared by every clone, so every value in it must be machine-independent:
+repo-relative paths, names, and settings, never absolute paths. A ready-to-copy
+example lives at <code>examples/multi-agent-review-config.example.json</code>; copy it to
 <code>.multi-agent-review/config.json</code> (or run <code>multi-agent-review init</code> to scaffold
 the same schema in place). The full schema:</p>
 <pre><code class="language-json">{
   &quot;config_version&quot;: 2,
-  &quot;cli_path&quot;: &quot;./bin/multi-agent-review&quot;,
+  &quot;cli_path&quot;: null,
   &quot;worktree_root&quot;: &quot;.review-worktrees&quot;,
   &quot;review_standard_path&quot;: null,
   &quot;default_lens&quot;: null,
@@ -348,9 +351,18 @@ the same schema in place). The full schema:</p>
   than the installed skill; update the plugin (<code>/plugin update</code>) rather than
   editing the version down. This check replaces the silent config drift the older
   copy-based distribution suffered.</li>
-<li><code>cli_path</code> -- path to the <code>multi-agent-review</code> binary. Optional; when unset the
-  skill resolves the CLI from the installed plugin, then <code>PATH</code>, then a consumer
-  <code>./bin/</code> shim.</li>
+<li><code>cli_path</code> -- optional override for the <code>multi-agent-review</code> binary, as a path
+  relative to the repo root. Default <code>null</code>: the skill discovers the CLI at run
+  time in every session -- the installed plugin's bundled shim, then <code>PATH</code>, then
+  a consumer <code>./bin/</code> shim -- and never writes what it finds back to this file.
+  Set it only when the repo carries its own shim that the skill should use, such
+  as <code>./bin/multi-agent-review</code>. Do not put an absolute path here: a path such as
+  a plugin-cache directory is bound to one machine and one plugin version (the
+  cache is replaced on every plugin update), so it breaks every other clone. For
+  a machine-local CLI, set <code>MULTI_AGENT_REVIEW_HOME</code> or <code>uv tool install</code> the
+  package instead. If the skill finds an absolute or out-of-repo value, it does
+  not use it: it falls back to discovery, reports the value as machine-specific
+  drift, and offers to reset it to <code>null</code>.</li>
 <li><code>worktree_root</code> -- directory under which both the engine's isolated review
   worktrees AND the skill's fix worktrees are created, plus the cleanup that
   manages them (default <code>.review-worktrees</code>, relative to the repo root).</li>
@@ -361,9 +373,37 @@ the same schema in place). The full schema:</p>
   <a href="#lenses">Lenses</a>.</li>
 <li><code>backlog</code> -- how the project tracks its durable backlog. Default <code>null</code> (not yet
   resolved). See <a href="#backlog-kinds">Backlog kinds</a>.</li>
+<li><code>models</code> -- per-provider model and effort overrides. Omit it to track the latest
+  models automatically. See <a href="#choosing-review-models">Choosing review models</a>.</li>
 </ul>
 <p>Every key except <code>config_version</code> is optional with a sensible default. Keys whose
 name begins with <code>_</code> are inline documentation written by <code>init</code> and are ignored.</p>
+<h4 id="choosing-review-models">Choosing review models</h4>
+<p>Reviews follow each vendor's latest top model on their own, so a new release
+needs no change here. Claude lanes use the CLI's latest-Opus alias. Codex lanes
+use the model the Codex CLI's catalog ranks first. Keeping the CLIs up to date is
+what keeps reviews current, because a CLI only knows the models of its own era.</p>
+<p>If the Codex catalog cannot be read, or it does not list the model in your Codex
+config, Codex lanes keep your configured model instead of risking a downgrade,
+and the review says so. <code>multi-agent-review doctor</code> shows what lanes would run
+right now.</p>
+<p>To override the automatic choice in a repo, set <code>models</code> in <code>config.json</code>:</p>
+<pre><code class="language-json">{
+  &quot;models&quot;: {
+    &quot;codex&quot;: {&quot;model&quot;: &quot;&lt;model id&gt;&quot;, &quot;effort&quot;: &quot;high&quot;},
+    &quot;claude&quot;: {&quot;model&quot;: null, &quot;effort&quot;: null}
+  }
+}
+</code></pre>
+<p>Each provider and field is optional. A value pins that setting, <code>null</code> hands it
+back to the CLI's own configuration, and leaving it out keeps the automatic
+choice. A pin stops tracking new releases, so prefer the automatic choice unless
+a repo needs a specific model. Lanes read this from the review worktree, so commit
+the change before it takes effect.</p>
+<p>Every review records what it ran on: the <code>## Review Models</code> section of the report,
+the <code>model</code> and <code>effort</code> of each lane in <code>result.json</code>, and the summary tree. These
+come from what the providers reported where they report it, so an alias shows as
+the model it resolved to.</p>
 <p>Composition is <strong>additive by default, replace by name</strong>: repo judgment chunks
 append to the built-in prompts, and a repo overlay entry whose name matches a
 packaged entry replaces it.</p>
@@ -501,31 +541,41 @@ instruction.</p>
 <ul>
 <li><code>multi-agent-review doctor</code> preflights the prerequisites no marketplace can
   install: the <code>claude</code> and <code>codex</code> CLIs on <code>PATH</code>, Codex MCP configuration in
-  <code>~/.codex/config.toml</code>, <code>uv</code>, and git worktree support; it also warns when the
+  <code>~/.codex/config.toml</code> (or <code>$CODEX_HOME/config.toml</code> when <code>CODEX_HOME</code> is set),
+  <code>uv</code>, and git worktree support; it also warns when the
   <code>CLAUDECODE</code> sandbox override will be needed. The skill runs it on first use in
   a repo and surfaces any failure with fix instructions instead of failing
   mid-review.</li>
 </ul>
 <p>The MCP check validates that Codex can actually use its config, not merely
-  that one exists. When the <code>codex</code> CLI is on <code>PATH</code>, doctor runs two probes,
-  each bounded by a 10-second timeout, matching the two states that degrade a
+  that one exists. When the <code>codex</code> CLI is on <code>PATH</code>, doctor runs two checks
+  using up to three <code>codex</code> calls, each bounded by a 10-second timeout, so this
+  check alone can take 30 seconds. They match the two states that degrade a
   real kickoff's codex lane to claude-only (<code>mcp_failure</code>):</p>
 <ul>
-<li><strong>Load</strong>: <code>codex mcp list --json</code>. A failure here warns with repair
-    guidance -- no <code>--mcp-mode</code> setting can bypass a config Codex cannot load,
-    because kickoff's own MCP discovery is that same command.</li>
-<li><strong>Override-apply</strong>: the same listing under the
-    <code>-c mcp_servers.&lt;name&gt;.enabled=false</code> overrides a default (disable-all)
-    kickoff emits for every configured server. Codex validates config more
-    strictly at override-apply time, so a config that lists fine (for example
-    one carrying an invalid server transport) can still refuse to start under
-    kickoff's overrides. This failure warns with the allowlist escape hatch --
-    <code>--mcp-mode allowlist --mcp-allow &lt;every configured server&gt;</code> plus the
-    matching merge-lane flags -- which works precisely because a full
-    allowlist emits zero overrides.</li>
+<li><strong>Load</strong> (one call): <code>codex mcp list --json</code>. A failure here warns with
+    repair guidance -- no <code>--mcp-mode</code> setting can bypass a config Codex cannot
+    load, because kickoff's own MCP discovery runs this listing too, with
+    <code>-c features.plugins=false</code> added in default (disable-all) mode. Doctor
+    stops at this failure, so it does not predict what kickoff's fallback to
+    the server names in <code>config.toml</code> would do.</li>
+<li><strong>Override-apply</strong> (two calls): the discovery a default (disable-all)
+    kickoff runs, then the listing again under the exact overrides that kickoff
+    emits: <code>-c features.plugins=false</code>, then
+    <code>-c mcp_servers.&lt;name&gt;.enabled=false</code> for every server still listed. Turning
+    the Codex plugin system off keeps plugin-provided servers out of the lane,
+    so they need no config edit; the lane also skips plugin skills and hooks.
+    Codex validates config more strictly at override-apply time, so a config
+    that lists fine (for example one carrying an invalid server transport) can
+    still refuse to start under kickoff's overrides. This failure warns with
+    the allowlist escape hatch --
+    <code>--mcp-mode allowlist --mcp-allow &lt;every server codex mcp list reports&gt;</code>
+    plus the matching merge-lane flags -- which works precisely because a full
+    allowlist emits zero overrides. The list must include plugin servers:
+    allowlist mode keeps plugins on, so an off-list one fails the same way.</li>
 </ul>
 <p>Without <code>codex</code> on <code>PATH</code> the check falls back to a static parse of
-  <code>~/.codex/config.toml</code>.</p>
+  <code>config.toml</code>.</p>
 <p><code>bash
   multi-agent-review doctor --output json</code></p>
 <p>JSON output is <code>{"ok": &lt;bool&gt;, "checks": [{"name", "status", "detail", "fix"}]}</code>

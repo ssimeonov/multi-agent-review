@@ -29,7 +29,7 @@ marketplace entry at a `vX.Y.Z` tag.
 Where there is no Claude Code session to host the skill, install just the binary:
 
 ```bash
-uv tool install git+https://github.com/ssimeonov/multi-agent-review@v0.3.1
+uv tool install git+https://github.com/ssimeonov/multi-agent-review@v0.5.3
 ```
 
 Omit the tag to track the latest release:
@@ -56,7 +56,7 @@ For a live, repo-aware answer from inside a session, run `/multi-review help` (o
 
 - [uv](https://docs.astral.sh/uv/)
 - git
-- `claude` CLI (Claude Code) on PATH for Claude-backed lanes
+- `claude` CLI (Claude Code 2.1.323 or later) on PATH for Claude-backed lanes
 - `codex` CLI on PATH for Codex-backed lanes
 
 `multi-agent-review doctor` checks all of these (plus Codex MCP config and git
@@ -79,8 +79,7 @@ pyproject.toml                   package + console scripts (version lockstep tar
 
 `multi_agent_review` runs its own lane runner with a deliberately minimal child
 environment and shells out to the `claude` / `codex` CLIs directly; it never
-talks to provider APIs. It has no dependency on any external agent-delegation or
-collaboration framework; the lane runner is self-contained.
+talks to provider APIs. The lane runner is self-contained.
 
 Entry points (each is a console script plus a self-locating `bin/` shim):
 
@@ -164,8 +163,9 @@ flavors with different fallbacks:
 
 - The repository/plugin shim (`bin/multi-agent-review` in this repo, also what
   an installed plugin runs): `MULTI_AGENT_REVIEW_HOME` dev override first, then
-  `CLAUDE_PLUGIN_ROOT` (running from an installed plugin), then self-locating
-  checkout mode (resolve the repo root from the shim's own location).
+  `CLAUDE_PLUGIN_ROOT` (running from an installed plugin), then self-location
+  from the shim's own path, where a tree with `.git` is a checkout and any other
+  tree is an installed plugin.
 - The consumer shim (`examples/consumer-bin-shims/multi-agent-review`, copied
   into other repos' `bin/`): `MULTI_AGENT_REVIEW_HOME` first, then the first
   non-shim `multi-agent-review` on PATH (the `uv tool install` binary), and if
@@ -173,25 +173,18 @@ flavors with different fallbacks:
 
 ### Testing plugin/skill behavior locally
 
-Add the checkout itself as a local marketplace, then install from it:
+From inside the checkout, add it as a local marketplace and install from it:
 
-```
-/plugin marketplace add /path/to/multi-agent-review
-/plugin install multi-agent-review@multi-agent-review
-```
-
-**Cache-copy gotcha.** Installed plugins are cache copies. Skill-file edits
-(`skills/multi-review/**`) do *not* propagate until you refresh the cache -- force a
-reinstall (or update the marketplace):
-
-```
-/plugin install multi-agent-review@multi-agent-review --force
+```bash
+claude plugin marketplace add --scope local /path/to/multi-agent-review
+claude plugin install multi-agent-review@multi-agent-review --scope local
 ```
 
-CLI edits are *not* subject to this: the `MULTI_AGENT_REVIEW_HOME` dev override
-(or, in plugin mode, the shim running the bundled source) covers them. The
-gotcha is specifically about skill Markdown, which Claude Code serves from the
-cache.
+Keep `--scope local`: the default user scope would point every repo on the
+machine at your working tree. Skill edits reach the next session with no
+reinstall, because a local marketplace is read straight from the folder.
+`CONTRIBUTING.md` has the details, including what to do if the plugin is also
+installed from another marketplace.
 
 ### Building the user guide HTML
 
@@ -209,14 +202,15 @@ the committed HTML is stale.
 
 ```bash
 uv run pytest          # unit suites; never launch agents
-uv run ruff check src  # baseline findings carried over from the extraction
-uv run mypy src        # baseline errors carried over from the extraction
+uv run ruff check src  # clean; must stay clean
+uv run python scripts/mypy_baseline.py  # mypy, failing only on NEW findings
 ```
 
-The ruff/mypy baselines were inherited verbatim from the origin project to keep
-the extraction behavior-identical; the gate for changes is "no NEW findings", not
-zero. Dev tools are version-pinned in `pyproject.toml` so the baselines stay
-comparable.
+The mypy baseline (`scripts/mypy-baseline.txt`) was inherited verbatim from the
+origin project to keep the extraction behavior-identical; the gate for changes is
+"no NEW findings", not zero. Dev tools are version-pinned in `pyproject.toml` so
+the baseline stays comparable. CI runs all of the above on every pull request;
+see `CONTRIBUTING.md`.
 
 Integration tests launch REAL claude/codex agents and are excluded by default;
 opt in with `uv run pytest -m integration`. See `tests/integration/README.md` for

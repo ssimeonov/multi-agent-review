@@ -14,7 +14,10 @@ from unittest import mock
 
 from multi_agent_review.config import ReviewConfigError
 from multi_agent_review.contracts import validate_report_contract_with_reason
+from multi_agent_review.lane_models import LaneModel, selection_log_line
+from multi_agent_review.runner import LaneSpec
 from multi_agent_review.workflow import (
+    _append_review_models_section,
     ChangedFilesInputError,
     KickoffConfig,
     _build_result_dict,
@@ -553,6 +556,146 @@ class WorkflowKickoffRetryTests(KickoffTestMixin, unittest.TestCase):
             self.assertEqual(payload["status"], "failed")
             self.assertEqual(payload["blocker"], "unknown_lens")
             self.assertIn("available lenses:", payload["message"])
+
+
+class ReviewModelRecordTests(KickoffTestMixin, unittest.TestCase):
+    """A finished review says which models produced it, from lane artifacts."""
+
+    WAVE = "wave-models"
+
+    def _write_lane_artifacts(self, spec: LaneSpec) -> None:
+        selection = selection_log_line(LaneModel("requested", "xhigh", "latest"))
+        header = "model: reported-codex\nreasoning effort: xhigh\n" if spec.provider == "codex" else ""
+        spec.log_file.write_text(selection + header, encoding="utf-8")
+        if spec.stream_file is not None:
+            spec.stream_file.write_text(
+                '{"type":"system","subtype":"init","model":"reported-claude"}\n',
+                encoding="utf-8",
+            )
+
+    def _run_kickoff(self, worktree: Path, *, failing_lane: str | None = None) -> tuple[int, dict, str]:
+        (worktree / ".git").mkdir(parents=True, exist_ok=True)
+        changed = worktree / "changed.txt"
+        changed.write_text("src/a.py\n", encoding="utf-8")
+        config = self._config(worktree, self.WAVE, changed, max_attempts=1, merge_max_attempts=1)
+
+        def fake_run_lane(spec, **kwargs):
+            self._write_lane_artifacts(spec)
+            if spec.lane == failing_lane:
+                spec.exit_file.write_text("1\n", encoding="utf-8")
+                return 1
+            self._mark_success(spec.report_file, spec.exit_file, merge=spec.lane == "merge")
+            return 0
+
+        with (
+            mock.patch("multi_agent_review.workflow.run_lane", side_effect=fake_run_lane),
+            mock.patch("multi_agent_review.workflow.subprocess.run", side_effect=self._git_run_side_effect(worktree)),
+            mock.patch("multi_agent_review.workflow.time.sleep", return_value=None),
+        ):
+            rc = run_kickoff(config)
+
+        result_path = worktree / "tmp" / "collaborations" / "jobs" / self.WAVE / "result.json"
+        report_path = worktree / "tmp" / "reviews" / f"{self.WAVE}-integrated.md"
+        return rc, json.loads(result_path.read_text(encoding="utf-8")), report_path.read_text(encoding="utf-8")
+
+    def test_dual_lane_review_records_every_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rc, result, report = self._run_kickoff(Path(td))
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["agents"]["claude"]["model"], "reported-claude")
+        self.assertEqual(result["agents"]["claude"]["effort"], "xhigh")
+        self.assertEqual(result["agents"]["codex"]["model"], "reported-codex")
+        self.assertEqual(result["agents"]["codex"]["model_source"], "latest")
+        self.assertEqual(result["merge"]["model"], "reported-codex")
+        self.assertTrue(
+            report.endswith(
+                "## Review Models\n\n"
+                "- claude: reported-claude, effort xhigh (latest)\n"
+                "- codex: reported-codex, effort xhigh (latest)\n"
+                "- merge: reported-codex, effort xhigh (latest)\n"
+            ),
+            report[-300:],
+        )
+
+    def test_degraded_report_names_only_the_lane_that_contributed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rc, result, report = self._run_kickoff(Path(td), failing_lane="codex")
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(result["degraded"])
+        self.assertIn("- claude: reported-claude", report)
+        self.assertNotIn("- codex:", report)
+        self.assertNotIn("- merge:", report)
+        # The failed lane is still attributable in the machine-readable record.
+        self.assertEqual(result["agents"]["codex"]["model"], "reported-codex")
+        self.assertNotIn("model", result["merge"])
+
+    def test_lane_fallback_reason_reaches_the_record(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job_dir = Path(td)
+            (job_dir / "codex.log").write_text(
+                selection_log_line(LaneModel(None, "xhigh", "cli-config", "the catalog is behind")),
+                encoding="utf-8",
+            )
+            result = _build_result_dict(
+                status="success",
+                wave=self.WAVE,
+                worktree=job_dir,
+                scope="dirty",
+                codex_report=job_dir / "codex.md",
+                job_dir=job_dir,
+            )
+        codex = result["agents"]["codex"]
+        self.assertIsNone(codex["model"])
+        self.assertEqual(codex["model_source"], "cli-config")
+        self.assertEqual(codex["model_note"], "the catalog is behind")
+
+    def test_result_shape_is_unchanged_when_no_lane_ran(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job_dir = Path(td)
+            result = _build_result_dict(
+                status="failed",
+                wave=self.WAVE,
+                worktree=job_dir,
+                scope="dirty",
+                codex_report=job_dir / "codex.md",
+                job_dir=job_dir,
+            )
+        self.assertNotIn("model", result["agents"]["codex"])
+
+    def test_unwritable_report_does_not_fail_a_finished_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            job_dir = Path(td)
+            (job_dir / "claude.log").write_text(
+                selection_log_line(LaneModel("opus", "xhigh", "latest")),
+                encoding="utf-8",
+            )
+            # A directory in the report's place makes the append raise OSError.
+            _append_review_models_section(job_dir, job_dir, ["claude"])
+
+    def test_global_merge_records_its_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            worktree = Path(td)
+            output_report = worktree / "tmp" / "reviews" / "canonical.md"
+            output_report.parent.mkdir(parents=True)
+
+            def fake_run_lane(spec, **kwargs):
+                self._write_lane_artifacts(spec)
+                self._mark_success(spec.report_file, spec.exit_file, merge=True)
+                return 0
+
+            with mock.patch("multi_agent_review.workflow.run_lane", side_effect=fake_run_lane):
+                rc = run_global_merge(
+                    wave="global-models",
+                    worktree=worktree,
+                    report_paths=[worktree / "a.md", worktree / "b.md"],
+                    output_report_path=output_report,
+                )
+            report = output_report.read_text(encoding="utf-8")
+
+        self.assertEqual(rc, 0)
+        self.assertIn("- global-merge: reported-codex, effort xhigh (latest)", report)
 
 
 class WorkflowScopeDiscoveryTests(unittest.TestCase):

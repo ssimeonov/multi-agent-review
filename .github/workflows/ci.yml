@@ -1,0 +1,100 @@
+# Continuous integration: the contributor quality gate from CONTRIBUTING.md.
+#
+# Free by design: nothing here launches a real agent CLI or needs a secret.
+# The paid integration tier (`uv run pytest -m integration`) stays a deliberate,
+# local, opt-in run; see tests/integration/README.md.
+#
+# Every step is a plain command that runs unchanged on a contributor machine,
+# so a red CI step can be reproduced locally by copying its `run:` line.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Supersede stale PR runs, but let every push to main finish so each main
+  # commit keeps its own result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint and gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: "0.12.18"
+          # mypy output depends on the target Python, so the gate always runs
+          # on the requires-python floor the baseline was generated with.
+          python-version: "3.11"
+
+      # --locked installs exactly uv.lock AND fails if pyproject.toml has
+      # drifted from it (the plugin shims run with --frozen against the
+      # shipped lock, so a stale lock is a real defect).
+      - name: Install pinned dev environment
+        run: uv sync --locked
+
+      - name: Ruff
+        run: uv run --frozen ruff check src
+
+      - name: Mypy (no new findings vs scripts/mypy-baseline.txt)
+        run: uv run --frozen python scripts/mypy_baseline.py
+
+      - name: Release preflight (internal-marker sweep)
+        run: scripts/release-preflight.sh
+
+      - name: ShellCheck (shims and scripts)
+        run: uv tool run --from shellcheck-py==0.11.0.1 shellcheck bin/* scripts/*.sh examples/consumer-bin-shims/*
+
+      - name: actionlint (workflow files)
+        run: uv tool run --from actionlint-py==1.7.12.25 actionlint
+
+  test:
+    name: Unit tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Floor of requires-python (>=3.11).
+          - os: ubuntu-24.04
+            python: "3.11"
+          # Newest stable Python.
+          - os: ubuntu-24.04
+            python: "3.14"
+          # macOS exercises the shim portability claims (BSD readlink without
+          # -f, the readlink fallbacks, the shim tests) on a non-GNU userland.
+          - os: macos-15
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: "0.12.18"
+          python-version: ${{ matrix.python }}
+
+      - name: Install pinned dev environment
+        run: uv sync --locked
+
+      # Unit tier only: the integration marker is deselected by the project
+      # pytest config and must never run here (it spends real API money).
+      # Includes the USER-GUIDE.html drift check.
+      - name: Pytest (unit tier)
+        run: uv run --frozen pytest -m "not integration"

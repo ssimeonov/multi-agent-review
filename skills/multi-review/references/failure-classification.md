@@ -34,6 +34,7 @@ The skill should reference these CLI outputs, not Python internals. The reason c
 | `cli_missing_or_bad_path` | 22, or any exit + CLI path error pattern in log | Agent binary not found or not executable | `failed` |
 | `lane_launch_os_error` | 24 | OS-level error launching the lane process | `failed` |
 | `lane_runtime_error` | 23 | Lane process raised an unhandled exception | `failed` |
+| `permission_mode_unavailable` | 28 | A Claude lane asked for auto mode, but its session started in another mode, so checks would have been denied unreviewed | `failed` |
 | `lane_timeout` | 124 | Lane hit the wall-clock timeout (`lane_timeout_sec`) | `failed` |
 | `stream_limit_exceeded` | 125 | Agent output stream exceeded `stream_max_bytes` | `failed` |
 | `lane_stalled_no_output` | 126 | Lane produced no stream growth within `no_growth_timeout_sec` | `failed` |
@@ -126,6 +127,13 @@ options:
    the issue is structural.
 
 Never silently discard the output. Always show the user what the agent produced.
+
+**`permission_mode_unavailable` (exit 28)**
+Auto mode is off for this machine's plan, model or policy, so Claude Code started the lane
+in Manual mode. Retrying gives the same result. Tell the user, and rerun with
+`--claude-permission-mode bypass` only if they agree to lanes running without permission
+checks and with the reviewed tree's project settings, whose hooks then run on their Mac.
+Don't suggest it for a branch someone else wrote.
 
 **`worktree_modified` (exit 127)**
 A review agent wrote to the worktree — this is a policy violation. The mutation guard

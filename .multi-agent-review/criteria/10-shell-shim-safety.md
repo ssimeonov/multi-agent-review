@@ -20,9 +20,10 @@ them to these standards:
 - Argument passthrough must preserve argv boundaries: `"$@"`, never `$@` or
   `$*`. The final `exec ... "$@"` is the contract.
 - The resolution order (`MULTI_AGENT_REVIEW_HOME` -> `CLAUDE_PLUGIN_ROOT` ->
-  self-locating checkout) must be honored exactly, first match wins, with no
-  silent fallback to a different checkout when a variable is set but points at a
-  missing tree. A set-but-broken override should fail loudly, not degrade to
+  self-location, where a tree with `.git` is a checkout and any other tree is an
+  installed plugin) must be honored exactly, first match wins, with no silent
+  fallback to a different checkout when a variable is set but points at a missing
+  tree. A set-but-broken override should fail loudly, not degrade to
   self-location.
 - Exit codes must propagate: the shim's exit status must be the CLI's. `exec`
   is correct; a plain call that drops `$?` is not.

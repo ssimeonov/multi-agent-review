@@ -12,11 +12,21 @@ import time
 import tomllib
 import traceback
 import hashlib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 from .contracts import validate_report_contract_with_reason
+from .lane_models import (
+    LaneModel,
+    LaneModelError,
+    claude_cli_args,
+    codex_cli_args,
+    codex_config_path,
+    select_lane_model,
+    selection_log_line,
+)
 
 
 class LaneConfigError(RuntimeError):
@@ -32,8 +42,17 @@ INVALID_SERVER_NAME_RE = re.compile(r"[\x00-\x1f\x7f]")
 UNSAFE_TOML_SERVER_NAME_RE = re.compile(r"[.=\[\]#]")
 MAX_INLINE_PROMPT_BYTES = 120_000
 
-# Minimal env allowlist for Codex subprocesses.  Matches
-# CodexAdapter._MINIMAL_ENV_KEYS in the agent-framework repo.
+# Codex plugins contribute MCP servers that config.toml does not declare. An
+# `mcp_servers.<name>.enabled=false` override for one of those creates a table
+# with no transport, and codex refuses to start ("invalid transport"). Turning
+# the plugin system off keeps those servers out of a disable-all lane, so it
+# never has to name them. This is a -c override and not `--disable plugins`
+# because `--disable` exits non-zero on a feature the CLI does not know, while
+# -c passes it through, so a codex without this feature still runs.
+CODEX_PLUGINS_OFF_ARGS: tuple[str, ...] = ("-c", "features.plugins=false")
+
+# Minimal env allowlist for Codex lane processes, so they do not inherit the
+# environment of whichever project or shell launched the review.
 _CODEX_ENV_ALLOWLIST: tuple[str, ...] = (
     "PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR",
     "CODEX_HOME", "OPENAI_API_KEY",
@@ -48,6 +67,37 @@ _CLAUDE_ENV_STRIP_KEYS: frozenset[str] = frozenset({
     "CLAUDE_CODE_ENTRYPOINT",
     "no_proxy",
 })
+# How a Claude lane may act. A lane reads code under review, which is untrusted
+# content, and nobody is there to answer a permission prompt.
+#
+# "auto": Claude Code's auto mode. The user's deny rules, hooks and sandbox apply
+# as in their own sessions, and a classifier reviews each action they do not
+# settle. `--permission-prompts none` denies anything that would still wait on a
+# person, so a lane never stalls on a prompt. The lane gets only the tools a
+# reviewer needs (built-in tools; MCP tools from an explicit --claude-mcp-config
+# stay available). It has no Edit or Write tool, but Bash can still change files:
+# auto mode reviews those commands and the mutation guard catches tracked changes.
+# The session is saved under a known id, so its transcript can be read afterwards.
+# If auto mode is unavailable, Claude Code starts in Manual mode; run_lane reads
+# the mode the session entered and fails the lane. Needs Claude Code 2.1.323 or
+# later.
+#
+# Settings: claude -p skips the workspace trust prompt, and the lane runs in the
+# reviewed tree, so that tree's .claude/settings*.json would configure its own
+# review: run hooks on the Mac, add allow rules, loosen the sandbox. Even its
+# deny rules are unsafe to keep: they could hide the tree's own files from the
+# reviewer. Auto-mode lanes therefore load user settings only. That also keeps
+# the tree's CLAUDE.md and .claude/rules out of the lane's context; the review
+# templates tell lanes to read them as reviewed content instead.
+# Bypass keeps the earlier user,project launch, hooks included.
+#
+# "bypass": the launch before auto mode, kept so the two can be compared, and as
+# a fallback. Permission checks are skipped: hooks still run, and the session is
+# not saved.
+CLAUDE_PERMISSION_MODES: tuple[str, ...] = ("auto", "bypass")
+DEFAULT_CLAUDE_PERMISSION_MODE = "auto"
+CLAUDE_REVIEW_TOOLS = "Read,Grep,Glob,Bash"
+
 WATCHDOG_TIMEOUT_SENTINEL = 9124
 WATCHDOG_STREAM_LIMIT_SENTINEL = 9125
 WATCHDOG_STALLED_SENTINEL = 9126
@@ -114,20 +164,26 @@ def _parse_trailing_json_payload(raw_stdout: str) -> object:
 
 
 def _discover_codex_mcp_servers(
-    codex_bin: str, worktree: Path, *, timeout_sec: float | None = None
+    codex_bin: str,
+    worktree: Path,
+    *,
+    config_args: Sequence[str] = (),
+    timeout_sec: float | None = None,
 ) -> list[str]:
     """Ask the codex CLI which MCP servers it can actually load.
 
-    ``timeout_sec`` bounds the subprocess for callers that must not hang
-    (doctor); the default of ``None`` waits indefinitely, preserving lane
-    discovery behavior. Every failure mode -- including a timeout -- raises
-    ``LaneMcpDiscoveryError``; the timeout message keeps the literal
-    ``mcp list failed`` substring that classification's MCP_FAILURE_RE
-    matches.
+    ``config_args`` are global codex flags placed before the ``mcp list``
+    subcommand, so a caller can list servers under the config a lane will run
+    with; the default lists everything codex loads. ``timeout_sec`` bounds the
+    subprocess for callers that must not hang (doctor); the default of
+    ``None`` waits indefinitely, preserving lane discovery behavior. Every
+    failure mode -- including a timeout -- raises ``LaneMcpDiscoveryError``;
+    the timeout message keeps the literal ``mcp list failed`` substring that
+    classification's MCP_FAILURE_RE matches.
     """
     try:
         proc = subprocess.run(
-            [codex_bin, "mcp", "list", "--json"],
+            [codex_bin, *config_args, "mcp", "list", "--json"],
             cwd=str(worktree),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -177,7 +233,9 @@ def _discover_codex_mcp_servers(
 
 
 def _discover_codex_mcp_servers_from_config() -> list[str]:
-    config_path = Path.home() / ".codex" / "config.toml"
+    # This must be the config codex itself reads: a server named here but absent
+    # from the active config gets a transport-less enabled=false override.
+    config_path = codex_config_path()
     if not config_path.exists():
         return []
     try:
@@ -224,34 +282,47 @@ def _build_codex_mcp_overrides(
     worktree: Path,
     mcp_mode: str,
     mcp_allow: str,
+    *,
+    timeout_sec: float | None = None,
 ) -> list[str]:
+    """Return the codex ``-c`` args that apply *mcp_mode* to a lane.
+
+    ``disable-all`` runs with the plugin system off and discovers under that
+    same override, so plugin servers never reach an ``enabled=false`` override.
+    The plugin override is emitted even when no servers remain: an empty list
+    no longer means there are no plugins. ``timeout_sec`` is passed through to
+    discovery for callers that must not hang (doctor).
+    """
     if mcp_mode == "auto":
         # Auto mode starts permissive; fallback is decided by classifier.
         return []
 
+    disable_all = mcp_mode == "disable-all"
+    base_args = CODEX_PLUGINS_OFF_ARGS if disable_all else ()
     try:
-        servers = _discover_codex_mcp_servers(codex_bin, worktree)
+        servers = _discover_codex_mcp_servers(
+            codex_bin, worktree, config_args=base_args, timeout_sec=timeout_sec
+        )
     except LaneMcpDiscoveryError as exc:
-        if mcp_mode != "disable-all":
+        if not disable_all:
             raise
+        # config.toml only ever names declared servers, so this list is
+        # already correct with plugins off.
         servers = _discover_codex_mcp_servers_from_config()
         if not servers:
             raise LaneMcpDiscoveryError(
                 "codex mcp list failed and no mcp_servers fallback was found for disable-all mode"
             ) from exc
-    if mcp_mode == "disable-all" and not servers:
+    if disable_all and not servers:
         config_servers = _discover_codex_mcp_servers_from_config()
         if config_servers:
             servers = config_servers
-    if not servers:
-        # No configured servers is a valid no-op for both disable-all/allowlist.
-        return []
 
-    overrides: list[str] = []
+    overrides = list(base_args)
     for server in servers:
         key = _codex_override_key(server)
         disable = False
-        if mcp_mode == "disable-all":
+        if disable_all:
             disable = True
         elif mcp_mode == "allowlist":
             disable = not _contains_csv_value(server, mcp_allow)
@@ -443,9 +514,13 @@ def _run_command_with_watchdog(
     _ensure_parent(stdout_path)
     _ensure_parent(stderr_path)
     with stdout_path.open("ab") as stdout_handle, stderr_path.open("ab") as stderr_handle:
+        # Lanes take their prompt as an argument and never read stdin. Inheriting the caller's
+        # stdin hangs them when it is an open pipe that never closes (a background shell):
+        # `codex exec` then waits for "additional input" until the watchdog stops it.
         proc = subprocess.Popen(
             list(cmd),
             cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
             stdout=stdout_handle,
             stderr=stderr_handle,
             start_new_session=True,
@@ -512,7 +587,7 @@ def _run_command_with_watchdog(
 
 
 def _build_codex_env() -> dict[str, str]:
-    """Build a minimal allowlist env for Codex, matching CodexAdapter._MINIMAL_ENV_KEYS in the agent-framework repo."""
+    """Build the minimal allowlist env for Codex."""
     return {k: os.environ[k] for k in _CODEX_ENV_ALLOWLIST if k in os.environ}
 
 
@@ -528,6 +603,107 @@ def _build_claude_env() -> dict[str, str]:
     return env
 
 
+def claude_permission_args(mode: str, session_id: str) -> list[str]:
+    """Return the ``claude`` arguments that set how a lane may act (see CLAUDE_PERMISSION_MODES)."""
+    if mode == "auto":
+        return [
+            "--permission-mode",
+            "auto",
+            "--permission-prompts",
+            "none",
+            "--tools",
+            CLAUDE_REVIEW_TOOLS,
+            "--session-id",
+            session_id,
+        ]
+    if mode == "bypass":
+        return ["--permission-mode", "bypassPermissions", "--no-session-persistence"]
+    raise LaneConfigError(
+        f"unknown claude permission mode {mode!r}; expected one of {', '.join(CLAUDE_PERMISSION_MODES)}"
+    )
+
+
+def _claude_settings_args(mode: str, spec: LaneSpec) -> list[str]:
+    """Which settings a Claude lane loads; see the note above CLAUDE_PERMISSION_MODES."""
+    if mode != "auto":
+        return ["--setting-sources", "user,project"]
+    _append_log_best_effort(
+        spec.log_file,
+        "[launch_lane] settings: user only; the reviewed tree's project and local settings "
+        "(hooks, permission rules, sandbox, env) and its CLAUDE.md are not loaded\n",
+    )
+    return ["--setting-sources", "user"]
+
+
+def _claude_permission_log_line(mode: str, session_id: str) -> str:
+    # The requested mode only. The mode the session entered is logged after the run, from the
+    # stream's init event, because Claude Code starts in Manual mode when auto mode is
+    # unavailable.
+    if mode == "auto":
+        return (
+            f"[launch_lane] claude permission mode requested=auto session_id={session_id} "
+            "(transcript saved under this id unless the host turns transcripts off)\n"
+        )
+    return "[launch_lane] claude permission mode requested=bypass (permission checks skipped, hooks still run, no transcript)\n"
+
+
+# The lane exit code when auto mode was requested and the session ran in another mode.
+CLAUDE_PERMISSION_MODE_UNAVAILABLE_EXIT = 28
+
+
+def _claude_session_permission_mode(stream_file: Path) -> str | None:
+    """The permission mode the stream's init event reports, or None when there is none."""
+    try:
+        with stream_file.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if '"init"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") == "system" and obj.get("subtype") == "init":
+                    mode = obj.get("permissionMode")
+                    return mode if isinstance(mode, str) else None
+    except OSError:
+        return None
+    return None
+
+
+def _claude_permission_denials(stream_file: Path) -> int | None:
+    """Count the denials the last result event reports, or None when there is no result event."""
+    count: int | None = None
+    try:
+        with stream_file.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if '"permission_denials"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") == "result" and isinstance(obj.get("permission_denials"), list):
+                    count = len(obj["permission_denials"])
+    except OSError:
+        return None
+    return count
+
+
+def _select_and_log_lane_model(spec: LaneSpec, codex_bin: str) -> LaneModel:
+    """Choose the lane's model and record the choice at the top of its log."""
+    try:
+        lane_model = select_lane_model(
+            spec.provider,
+            worktree=spec.worktree,
+            codex_bin=codex_bin,
+            codex_env=_build_codex_env(),
+        )
+    except LaneModelError as exc:
+        raise LaneConfigError(str(exc)) from exc
+    _append_log_best_effort(spec.log_file, selection_log_line(lane_model))
+    return lane_model
+
+
 def run_lane(
     spec: LaneSpec,
     *,
@@ -540,6 +716,7 @@ def run_lane(
     timeout_sec: int,
     claude_stream_max_bytes: int,
     no_growth_timeout_sec: int | None = None,
+    claude_permission_mode: str = DEFAULT_CLAUDE_PERMISSION_MODE,
 ) -> int:
     """Run one lane and return normalized exit code."""
     provider_exit_sidecar = spec.exit_file.with_suffix(".provider_exit")
@@ -596,6 +773,7 @@ def run_lane(
     watchdog_event = False
     try:
         if spec.provider == "codex":
+            lane_model = _select_and_log_lane_model(spec, codex_bin)
             cmd = [
                 codex_bin,
                 "exec",
@@ -607,6 +785,7 @@ def run_lane(
                 str(spec.worktree),
                 "--output-last-message",
                 str(spec.report_file),
+                *codex_cli_args(lane_model),
             ]
             overrides = _build_codex_mcp_overrides(codex_bin, spec.worktree, mcp_mode, mcp_allow)
             cmd.extend(overrides)
@@ -645,15 +824,16 @@ def run_lane(
                     "claude provider requires mcp_mode=disable-all and empty mcp_allow; "
                     "use claude_mcp_config for MCP control"
                 )
+            session_id = str(uuid.uuid4())
+            permission_args = claude_permission_args(claude_permission_mode, session_id)
+            lane_model = _select_and_log_lane_model(spec, codex_bin)
+            _append_log_best_effort(spec.log_file, _claude_permission_log_line(claude_permission_mode, session_id))
             cmd = [
                 claude_bin,
                 "-p",
                 prompt,
-                "--permission-mode",
-                "bypassPermissions",
-                "--no-session-persistence",
-                "--setting-sources",
-                "user,project",
+                *permission_args,
+                *_claude_settings_args(claude_permission_mode, spec),
                 "--output-format",
                 "stream-json",
                 "--include-partial-messages",
@@ -661,6 +841,7 @@ def run_lane(
                 "--strict-mcp-config",
                 "--mcp-config",
                 str(claude_mcp_config),
+                *claude_cli_args(lane_model),
             ]
             claude_env = _build_claude_env()
             effective_no_growth_timeout_sec = _effective_no_growth_timeout(timeout_sec, no_growth_timeout_sec)
@@ -689,6 +870,25 @@ def run_lane(
                     WATCHDOG_STREAM_LIMIT_SENTINEL: 125,
                     WATCHDOG_STALLED_SENTINEL: 126,
                 }[exit_code]
+            denials = _claude_permission_denials(spec.stream_file)
+            if denials is not None:
+                _append_log_best_effort(spec.log_file, f"[launch_lane] claude permission denials: {denials}\n")
+            session_mode = _claude_session_permission_mode(spec.stream_file)
+            if session_mode is not None:
+                _append_log_best_effort(spec.log_file, f"[launch_lane] claude session permission mode={session_mode}\n")
+            if claude_permission_mode == "auto" and session_mode is not None and session_mode != "auto":
+                # Without auto mode, --permission-prompts none denies every action that would
+                # ask, so the lane could read code but not run checks, and its report would
+                # look like a full review. Fail it instead.
+                _append_log_best_effort(
+                    spec.log_file,
+                    f"[launch_lane] auto mode was requested but the session ran in {session_mode} mode, "
+                    "so actions that need a check were denied unreviewed. Auto mode may be off for this "
+                    "plan, model or policy. Rerun with --claude-permission-mode bypass, or make auto "
+                    "mode available.\n",
+                )
+                _write_exit_best_effort(spec.exit_file, CLAUDE_PERMISSION_MODE_UNAVAILABLE_EXIT)
+                return CLAUDE_PERMISSION_MODE_UNAVAILABLE_EXIT
             if not (watchdog_event and exit_code == 23):
                 claude_result_extracted = _extract_claude_result(
                     spec.stream_file,

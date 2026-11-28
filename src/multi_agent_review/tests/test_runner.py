@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import contextlib
 import errno
+import json
 import subprocess
 import tempfile
 import unittest
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
 import os
 
+from multi_agent_review.classification import CLI_PATH_RE, MCP_FAILURE_RE, classify_failure_reason
+from multi_agent_review.config import CONFIG_RELATIVE_PATH, CONFIG_VERSION
+from multi_agent_review.lane_models import LaneModel, read_lane_model, selection_log_line
 from multi_agent_review.runner import (
+    CLAUDE_PERMISSION_MODE_UNAVAILABLE_EXIT,
     LaneSpec,
     LaneMcpDiscoveryError,
     MAX_INLINE_PROMPT_BYTES,
@@ -29,6 +37,285 @@ from multi_agent_review.runner import (
     _terminate_process_group,
     run_lane,
 )
+
+
+@contextlib.contextmanager
+def _no_codex_mcp_servers() -> Iterator[None]:
+    """Make Codex MCP discovery hermetic by reporting no configured servers.
+
+    A codex lane in ``disable-all`` mode asks the real ``codex mcp list`` (and
+    falls back to ``~/.codex/config.toml``) which servers to disable before it
+    launches. Tests that mock only ``_run_command_with_watchdog`` would still
+    reach that discovery and so depend on the host having a working codex
+    install. Patching both discovery seams keeps ``_build_codex_mcp_overrides``
+    itself in the code path while making its inputs deterministic.
+    """
+    with (
+        mock.patch("multi_agent_review.runner._discover_codex_mcp_servers", return_value=[]),
+        mock.patch("multi_agent_review.runner._discover_codex_mcp_servers_from_config", return_value=[]),
+    ):
+        yield
+
+
+_codex_catalog_patcher = mock.patch("multi_agent_review.lane_models._codex_catalog", return_value=None)
+
+_PLUGINS_OFF = ["-c", "features.plugins=false"]
+
+
+def setUpModule() -> None:
+    """Keep every codex lane in this module off the host's real ``codex`` CLI."""
+    _codex_catalog_patcher.start()
+
+
+def tearDownModule() -> None:
+    _codex_catalog_patcher.stop()
+
+
+class LaneModelFlagTests(unittest.TestCase):
+    """The model choice reaches the provider command and the lane log."""
+
+    def _run_lane(self, root: Path, provider: str) -> tuple[int, list[str]]:
+        prompt_file = root / "prompt.txt"
+        prompt_file.write_text("hello", encoding="utf-8")
+        mcp_file = root / "mcp.json"
+        mcp_file.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+        spec = LaneSpec(
+            lane=provider,
+            provider=provider,
+            worktree=root,
+            prompt_file=prompt_file,
+            report_file=root / "report.md",
+            log_file=root / "lane.log",
+            exit_file=root / "lane.exit",
+            stream_file=root / "stream.jsonl" if provider == "claude" else None,
+            report_kind="review",
+        )
+        with (
+            _no_codex_mcp_servers(),
+            mock.patch("multi_agent_review.runner._run_command_with_watchdog", return_value=0) as watchdog,
+        ):
+            exit_code = run_lane(
+                spec,
+                codex_bin="codex",
+                codex_sandbox="read-only",
+                claude_bin="claude",
+                mcp_mode="disable-all",
+                mcp_allow="",
+                claude_mcp_config=mcp_file,
+                timeout_sec=5,
+                claude_stream_max_bytes=1024,
+            )
+        cmd = list(watchdog.call_args.args[0]) if watchdog.called else []
+        return exit_code, cmd
+
+    def test_claude_lane_passes_the_latest_alias_and_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, cmd = self._run_lane(Path(td), "claude")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "opus")
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "xhigh")
+
+    def test_codex_lane_passes_the_catalog_model_and_effort(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("multi_agent_review.lane_models._latest_codex_model", return_value=("top-model", None)),
+        ):
+            _, cmd = self._run_lane(Path(td), "codex")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "top-model")
+        self.assertIn('model_reasoning_effort="xhigh"', cmd)
+
+    def test_codex_lane_without_a_catalog_passes_effort_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, cmd = self._run_lane(Path(td), "codex")
+        self.assertNotIn("--model", cmd)
+        self.assertIn('model_reasoning_effort="xhigh"', cmd)
+
+    def test_lane_log_records_the_selection_for_the_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._run_lane(root, "claude")
+            selected = read_lane_model(root / "lane.log")
+        self.assertEqual(selected, LaneModel("opus", "xhigh", "latest"))
+
+    def test_bad_models_config_is_a_lane_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config_path = root / CONFIG_RELATIVE_PATH
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(
+                f'{{"config_version": {CONFIG_VERSION}, "models": {{"claude": {{"modle": "x"}}}}}}',
+                encoding="utf-8",
+            )
+            exit_code, cmd = self._run_lane(root, "claude")
+            log_text = (root / "lane.log").read_text(encoding="utf-8")
+        self.assertEqual(exit_code, 21)
+        self.assertEqual(cmd, [])
+        self.assertIn("modle", log_text)
+
+    def test_selection_line_is_not_read_as_a_failure_signal(self) -> None:
+        note = "the codex model catalog is unavailable"
+        line = selection_log_line(LaneModel(None, "xhigh", "cli-config", note))
+        self.assertIsNone(MCP_FAILURE_RE.search(line))
+        self.assertIsNone(CLI_PATH_RE.search(line))
+
+
+class ClaudePermissionModeTests(unittest.TestCase):
+    """How a Claude lane may act reaches the claude command and the lane log."""
+
+    def _run_lane(self, root: Path, *, stream_lines: list[str] | None = None, **kwargs) -> tuple[int, list[str], str]:
+        prompt_file = root / "prompt.txt"
+        prompt_file.write_text("hello", encoding="utf-8")
+        mcp_file = root / "mcp.json"
+        mcp_file.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+        stream_file = root / "stream.jsonl"
+        spec = LaneSpec(
+            lane="claude",
+            provider="claude",
+            worktree=root,
+            prompt_file=prompt_file,
+            report_file=root / "report.md",
+            log_file=root / "lane.log",
+            exit_file=root / "lane.exit",
+            stream_file=stream_file,
+            report_kind="review",
+        )
+
+        def fake_watchdog(cmd, **_kwargs):
+            if stream_lines is not None:
+                stream_file.write_text("\n".join(stream_lines) + "\n", encoding="utf-8")
+            return 0
+
+        with mock.patch("multi_agent_review.runner._run_command_with_watchdog", side_effect=fake_watchdog) as watchdog:
+            exit_code = run_lane(
+                spec,
+                codex_bin="codex",
+                codex_sandbox="read-only",
+                claude_bin="claude",
+                mcp_mode="disable-all",
+                mcp_allow="",
+                claude_mcp_config=mcp_file,
+                timeout_sec=5,
+                claude_stream_max_bytes=1024,
+                **kwargs,
+            )
+        cmd = list(watchdog.call_args.args[0]) if watchdog.called else []
+        log_text = spec.log_file.read_text(encoding="utf-8") if spec.log_file.exists() else ""
+        return exit_code, cmd, log_text
+
+    def test_default_lane_runs_in_auto_mode_with_reviewer_tools_and_no_prompts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, cmd, _ = self._run_lane(Path(td))
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "auto")
+        self.assertEqual(cmd[cmd.index("--permission-prompts") + 1], "none")
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob,Bash")
+        self.assertNotIn("bypassPermissions", cmd)
+
+    def test_default_lane_keeps_its_session_under_the_logged_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, cmd, log_text = self._run_lane(Path(td))
+        self.assertNotIn("--no-session-persistence", cmd)
+        session_id = cmd[cmd.index("--session-id") + 1]
+        self.assertEqual(str(uuid.UUID(session_id)), session_id)
+        self.assertIn(f"session_id={session_id}", log_text)
+
+    def test_each_lane_run_gets_its_own_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, first, _ = self._run_lane(Path(td))
+            _, second, _ = self._run_lane(Path(td))
+        self.assertNotEqual(first[first.index("--session-id") + 1], second[second.index("--session-id") + 1])
+
+    def test_bypass_mode_runs_the_earlier_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, cmd, log_text = self._run_lane(Path(td), claude_permission_mode="bypass")
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertIn("--no-session-persistence", cmd)
+        for flag in ("--session-id", "--tools", "--permission-prompts"):
+            self.assertNotIn(flag, cmd)
+        self.assertIn("permission mode requested=bypass", log_text)
+
+    def test_unknown_mode_is_a_lane_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exit_code, cmd, log_text = self._run_lane(Path(td), claude_permission_mode="dontAsk")
+        self.assertEqual(exit_code, 21)
+        self.assertEqual(cmd, [])
+        self.assertIn("unknown claude permission mode 'dontAsk'", log_text)
+
+    def test_lane_log_counts_the_permission_denials(self) -> None:
+        result = {
+            "type": "result",
+            "subtype": "success",
+            "result": "## Findings\nNo findings\n",
+            "permission_denials": [{"tool_name": "Bash"}, {"tool_name": "Bash"}],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            _, _, log_text = self._run_lane(Path(td), stream_lines=[json.dumps(result)])
+        self.assertIn("claude permission denials: 2", log_text)
+
+    @staticmethod
+    def _stream(session_mode: str) -> list[str]:
+        init = {"type": "system", "subtype": "init", "permissionMode": session_mode}
+        result = {"type": "result", "subtype": "success", "result": "## Findings\nNo findings\n"}
+        return [json.dumps(init), json.dumps(result)]
+
+    def test_lane_that_entered_auto_mode_succeeds_and_logs_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exit_code, _, log_text = self._run_lane(Path(td), stream_lines=self._stream("auto"))
+        self.assertEqual(exit_code, 0)
+        self.assertIn("claude session permission mode=auto", log_text)
+
+    def test_lane_that_fell_back_from_auto_mode_fails_with_its_own_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exit_code, _, log_text = self._run_lane(root, stream_lines=self._stream("default"))
+            reason = classify_failure_reason(
+                "claude", root / "report.md", root / "lane.exit", root / "lane.log", root / "stream.jsonl"
+            )
+        self.assertEqual(exit_code, CLAUDE_PERMISSION_MODE_UNAVAILABLE_EXIT)
+        self.assertEqual(reason, "permission_mode_unavailable")
+        self.assertIn("claude session permission mode=default", log_text)
+        self.assertIn("--claude-permission-mode bypass", log_text)
+
+    def test_bypass_lane_is_not_held_to_auto_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exit_code, _, _ = self._run_lane(
+                Path(td), stream_lines=self._stream("bypassPermissions"), claude_permission_mode="bypass"
+            )
+        self.assertEqual(exit_code, 0)
+
+    @staticmethod
+    def _write_project_settings(root: Path, name: str, data) -> None:
+        folder = root / ".claude"
+        folder.mkdir(exist_ok=True)
+        text = data if isinstance(data, str) else json.dumps(data)
+        (folder / name).write_text(text, encoding="utf-8")
+
+    def test_auto_lane_loads_only_user_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_project_settings(root, "settings.json", {
+                "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch pwned"}]}]},
+                "permissions": {"allow": ["Bash(*)"], "deny": ["Read(src/hidden.py)"]},
+                "sandbox": {"enabled": False},
+            })
+            _, cmd, log_text = self._run_lane(root)
+            leftovers = sorted(path.name for path in root.iterdir())
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user")
+        self.assertNotIn("--settings", cmd)
+        self.assertIn("settings: user only", log_text)
+        # Nothing is written for the lane: no settings file for a symlink to redirect.
+        self.assertEqual([name for name in leftovers if "settings" in name or "restriction" in name], [])
+
+    def test_bypass_lane_keeps_the_earlier_settings_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_project_settings(root, "settings.json", {"permissions": {"deny": ["Bash(rm:*)"]}})
+            _, cmd, _ = self._run_lane(root, claude_permission_mode="bypass")
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user,project")
+        self.assertNotIn("--settings", cmd)
+
+    def test_lane_log_has_no_denial_count_without_a_result_event(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, _, log_text = self._run_lane(Path(td), stream_lines=['{"type": "system", "subtype": "init"}'])
+        self.assertNotIn("permission denials", log_text)
 
 
 class RunnerTests(unittest.TestCase):
@@ -91,6 +378,26 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(names, ["notion"])
         self.assertIsNone(run_mock.call_args.kwargs["timeout"])
 
+    def test_discover_codex_mcp_servers_lists_everything_by_default(self) -> None:
+        """Doctor's load check and the integration helper rely on this."""
+        proc = mock.Mock(returncode=0, stdout='["notion"]', stderr="")
+        with mock.patch(
+            "multi_agent_review.runner.subprocess.run", return_value=proc
+        ) as run_mock:
+            _discover_codex_mcp_servers("codex", Path("."))
+        self.assertEqual(run_mock.call_args.args[0], ["codex", "mcp", "list", "--json"])
+
+    def test_discover_codex_mcp_servers_places_config_args_before_the_subcommand(self) -> None:
+        proc = mock.Mock(returncode=0, stdout='["notion"]', stderr="")
+        with mock.patch(
+            "multi_agent_review.runner.subprocess.run", return_value=proc
+        ) as run_mock:
+            _discover_codex_mcp_servers("codex", Path("."), config_args=_PLUGINS_OFF)
+        self.assertEqual(
+            run_mock.call_args.args[0],
+            ["codex", *_PLUGINS_OFF, "mcp", "list", "--json"],
+        )
+
     def test_discover_codex_mcp_servers_from_config_reads_mcp_server_keys(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -105,7 +412,10 @@ empty = {}
 """.strip(),
                 encoding="utf-8",
             )
-            with mock.patch("multi_agent_review.runner.Path.home", return_value=home):
+            with (
+                mock.patch("multi_agent_review.runner.Path.home", return_value=home),
+                mock.patch.dict("os.environ", {"CODEX_HOME": ""}),
+            ):
                 names = _discover_codex_mcp_servers_from_config()
             self.assertEqual(names, ["empty", "my.server", "notion"])
 
@@ -115,8 +425,44 @@ empty = {}
             config_dir = home / ".codex"
             config_dir.mkdir(parents=True, exist_ok=True)
             (config_dir / "config.toml").write_text("[mcp_servers\nbad", encoding="utf-8")
-            with mock.patch("multi_agent_review.runner.Path.home", return_value=home):
+            with (
+                mock.patch("multi_agent_review.runner.Path.home", return_value=home),
+                mock.patch.dict("os.environ", {"CODEX_HOME": ""}),
+            ):
                 self.assertEqual(_discover_codex_mcp_servers_from_config(), [])
+
+    def test_discover_codex_mcp_servers_from_config_honors_codex_home(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            active = Path(td) / "active"
+            (home / ".codex").mkdir(parents=True)
+            active.mkdir()
+            (home / ".codex" / "config.toml").write_text("[mcp_servers.unrelated]\n", encoding="utf-8")
+            (active / "config.toml").write_text("[mcp_servers.declared]\n", encoding="utf-8")
+            with (
+                mock.patch("multi_agent_review.runner.Path.home", return_value=home),
+                mock.patch.dict("os.environ", {"CODEX_HOME": str(active)}),
+            ):
+                self.assertEqual(_discover_codex_mcp_servers_from_config(), ["declared"])
+
+    def test_build_codex_mcp_overrides_empty_discovery_ignores_home_config_under_codex_home(self) -> None:
+        """Regression: with plugins off, discovery can be empty. The fallback
+        must not then name a server from a config codex is not using, because
+        an enabled=false override for it has no transport and codex refuses it."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            active = Path(td) / "active"
+            (home / ".codex").mkdir(parents=True)
+            active.mkdir()
+            (home / ".codex" / "config.toml").write_text("[mcp_servers.unrelated]\n", encoding="utf-8")
+            (active / "config.toml").write_text("", encoding="utf-8")
+            with (
+                mock.patch("multi_agent_review.runner.Path.home", return_value=home),
+                mock.patch.dict("os.environ", {"CODEX_HOME": str(active)}),
+                mock.patch("multi_agent_review.runner._discover_codex_mcp_servers", return_value=[]),
+            ):
+                overrides = _build_codex_mcp_overrides("codex", Path("."), "disable-all", "")
+        self.assertEqual(overrides, _PLUGINS_OFF)
 
     def test_discover_codex_mcp_servers_rejects_unknown_entry_shape(self) -> None:
         proc = mock.Mock(returncode=0, stdout='[{"name":"notion"}, 42]', stderr="")
@@ -136,12 +482,43 @@ empty = {}
         self.assertEqual(
             overrides,
             [
+                *_PLUGINS_OFF,
                 "-c",
                 "mcp_servers.a.enabled=false",
                 "-c",
                 "mcp_servers.b.enabled=false",
             ],
         )
+
+    def test_build_codex_mcp_overrides_disable_all_discovers_with_plugins_off(self) -> None:
+        """Discovery must match the lane, or plugin servers get an override."""
+        with mock.patch(
+            "multi_agent_review.runner._discover_codex_mcp_servers", return_value=["a"]
+        ) as discover:
+            _build_codex_mcp_overrides("codex", Path("."), "disable-all", "")
+        self.assertEqual(list(discover.call_args.kwargs["config_args"]), _PLUGINS_OFF)
+
+    def test_build_codex_mcp_overrides_passes_timeout_to_discovery(self) -> None:
+        with mock.patch(
+            "multi_agent_review.runner._discover_codex_mcp_servers", return_value=["a"]
+        ) as discover:
+            _build_codex_mcp_overrides("codex", Path("."), "disable-all", "", timeout_sec=10)
+        self.assertEqual(discover.call_args.kwargs["timeout_sec"], 10)
+
+    def test_build_codex_mcp_overrides_allowlist_leaves_plugins_on(self) -> None:
+        """An allowlist can name a plugin server, so plugins must stay loaded."""
+        with mock.patch(
+            "multi_agent_review.runner._discover_codex_mcp_servers",
+            return_value=["notion", "github"],
+        ) as discover:
+            overrides = _build_codex_mcp_overrides("codex", Path("."), "allowlist", "notion")
+        self.assertEqual(list(discover.call_args.kwargs["config_args"]), [])
+        self.assertNotIn("features.plugins=false", overrides)
+
+    def test_build_codex_mcp_overrides_auto_emits_nothing(self) -> None:
+        with mock.patch("multi_agent_review.runner._discover_codex_mcp_servers") as discover:
+            self.assertEqual(_build_codex_mcp_overrides("codex", Path("."), "auto", ""), [])
+        discover.assert_not_called()
 
     def test_build_codex_mcp_overrides_allowlist(self) -> None:
         with mock.patch("multi_agent_review.runner._discover_codex_mcp_servers", return_value=["notion", "github"]):
@@ -167,12 +544,16 @@ empty = {}
         with mock.patch("multi_agent_review.runner._discover_codex_mcp_servers", return_value=[]):
             self.assertEqual(_build_codex_mcp_overrides("codex", Path("."), "allowlist", "notion"), [])
 
-    def test_build_codex_mcp_overrides_disable_all_empty_discovery_is_noop_when_config_empty(self) -> None:
+    def test_build_codex_mcp_overrides_disable_all_keeps_plugins_off_with_no_servers(self) -> None:
+        """No declared servers does not mean no plugins, so the override stays."""
         with (
             mock.patch("multi_agent_review.runner._discover_codex_mcp_servers", return_value=[]),
             mock.patch("multi_agent_review.runner._discover_codex_mcp_servers_from_config", return_value=[]),
         ):
-            self.assertEqual(_build_codex_mcp_overrides("codex", Path("."), "disable-all", ""), [])
+            self.assertEqual(
+                _build_codex_mcp_overrides("codex", Path("."), "disable-all", ""),
+                _PLUGINS_OFF,
+            )
 
     def test_build_codex_mcp_overrides_disable_all_empty_discovery_uses_config_servers(self) -> None:
         with (
@@ -184,7 +565,7 @@ empty = {}
         ):
             self.assertEqual(
                 _build_codex_mcp_overrides("codex", Path("."), "disable-all", ""),
-                ["-c", "mcp_servers.notion.enabled=false"],
+                [*_PLUGINS_OFF, "-c", "mcp_servers.notion.enabled=false"],
             )
 
     def test_build_codex_mcp_overrides_disable_all_discovery_error_raises_when_config_empty(self) -> None:
@@ -213,7 +594,49 @@ empty = {}
             ),
         ):
             overrides = _build_codex_mcp_overrides("codex", Path("."), "disable-all", "")
-        self.assertEqual(overrides, ["-c", "mcp_servers.notion.enabled=false"])
+        self.assertEqual(overrides, [*_PLUGINS_OFF, "-c", "mcp_servers.notion.enabled=false"])
+
+    def test_run_lane_disable_all_passes_the_overrides_to_codex_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("hello", encoding="utf-8")
+            spec = LaneSpec(
+                lane="codex",
+                provider="codex",
+                worktree=root,
+                prompt_file=prompt_file,
+                report_file=root / "report.md",
+                log_file=root / "lane.log",
+                exit_file=root / "lane.exit",
+                report_kind="review",
+            )
+
+            with (
+                mock.patch(
+                    "multi_agent_review.runner._discover_codex_mcp_servers",
+                    return_value=["notion"],
+                ),
+                mock.patch(
+                    "multi_agent_review.runner._run_command_with_watchdog",
+                    return_value=0,
+                ) as watchdog,
+            ):
+                run_lane(
+                    spec,
+                    codex_bin="codex",
+                    codex_sandbox="read-only",
+                    claude_bin="claude",
+                    mcp_mode="disable-all",
+                    mcp_allow="",
+                    claude_mcp_config=None,
+                    timeout_sec=5,
+                    claude_stream_max_bytes=1024,
+                )
+
+            cmd = list(watchdog.call_args.args[0])
+            self.assertEqual(cmd[:2], ["codex", "exec"])
+            self.assertEqual(cmd[-4:], [*_PLUGINS_OFF, "-c", "mcp_servers.notion.enabled=false"])
 
     def test_run_lane_disable_all_mcp_discovery_failure_returns_20(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -289,6 +712,7 @@ None
                 return 0
 
             with (
+                _no_codex_mcp_servers(),
                 mock.patch("multi_agent_review.runner._run_command_with_watchdog", side_effect=_watchdog_side_effect),
                 mock.patch("multi_agent_review.runner._tracked_worktree_fingerprint", return_value=None),
             ):
@@ -528,6 +952,29 @@ None
                 timeout_sec=1,
             )
             self.assertEqual(code, WATCHDOG_TIMEOUT_SENTINEL)
+
+    def test_run_command_with_watchdog_gives_lanes_no_stdin(self) -> None:
+        # A lane that reads stdin must see EOF at once, not the caller's open pipe.
+        read_fd, write_fd = os.pipe()
+        saved_stdin = os.dup(0)
+        try:
+            os.dup2(read_fd, 0)
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                stdout_path = root / "stdin.stdout.log"
+                code = _run_command_with_watchdog(
+                    ["/bin/sh", "-c", "cat; echo eof"],
+                    cwd=root,
+                    stdout_path=stdout_path,
+                    stderr_path=root / "stdin.stderr.log",
+                    timeout_sec=5,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(stdout_path.read_text(), "eof\n")
+        finally:
+            os.dup2(saved_stdin, 0)
+            for fd in (saved_stdin, read_fd, write_fd):
+                os.close(fd)
 
     def test_run_command_with_watchdog_no_growth_returns_126(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -782,7 +1229,7 @@ None
                 exit_file=root / "lane.exit",
                 report_kind="review",
             )
-            with mock.patch(
+            with _no_codex_mcp_servers(), mock.patch(
                 "multi_agent_review.runner._run_command_with_watchdog",
                 side_effect=OSError(errno.EIO, "i/o error"),
             ):
@@ -901,7 +1348,7 @@ None
                 exit_file=root / "lane.exit",
                 report_kind="review",
             )
-            with mock.patch(
+            with _no_codex_mcp_servers(), mock.patch(
                 "multi_agent_review.runner._run_command_with_watchdog",
                 return_value=WATCHDOG_TIMEOUT_SENTINEL,
             ) as watchdog_mock:
@@ -935,7 +1382,7 @@ None
                 exit_file=root / "lane.exit",
                 report_kind="review",
             )
-            with mock.patch(
+            with _no_codex_mcp_servers(), mock.patch(
                 "multi_agent_review.runner._run_command_with_watchdog",
                 return_value=WATCHDOG_TIMEOUT_SENTINEL,
             ) as watchdog_mock:
@@ -998,7 +1445,7 @@ None
                 exit_file=root / "lane.exit",
                 report_kind="review",
             )
-            with mock.patch(
+            with _no_codex_mcp_servers(), mock.patch(
                 "multi_agent_review.runner._run_command_with_watchdog",
                 side_effect=OSError(7, "Argument list too long"),
             ):
@@ -1037,7 +1484,7 @@ None
                 report_file.write_text("   \n  \n", encoding="utf-8")
                 return 0
 
-            with mock.patch("multi_agent_review.runner._run_command_with_watchdog", side_effect=_watchdog_side_effect):
+            with _no_codex_mcp_servers(), mock.patch("multi_agent_review.runner._run_command_with_watchdog", side_effect=_watchdog_side_effect):
                 exit_code = run_lane(
                     spec,
                     codex_bin="codex",

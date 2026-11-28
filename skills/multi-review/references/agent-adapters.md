@@ -20,11 +20,7 @@ Each agent section follows: Strengths → Behavioral quirks → Failure recovery
 - `multi-agent-review` CLI
   - is a required tool you will get access to during capability discovery.
   - implemented by the `multi_agent_review` Python library, which shells out
-    to the `claude`/`codex` CLIs directly (no `agent_framework` dependency).
-- `agent-delegation` CLI
-  - DO NOT use it directly unless you are diagnosing problems with `multi-agent-review`.
-  - This is the CLI for the `agent_framework` library, which lives in the
-    separate agent-framework repo.
+    to the `claude`/`codex` CLIs directly.
 
 ---
 
